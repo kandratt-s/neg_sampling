@@ -1,0 +1,6 @@
+*.jsonl
+*.part
+*.part.log
+*.chunk
+*.headers
+download_checkpoint.json*

@@ -1,0 +1,19 @@
+# Пути внутри датасета отсчитываются от root. URL указывает на неизменяемую ревизию.
+root = "../../Amazon-Reviews-2023"
+
+[reviews]
+path = "raw/review_categories/Toys_and_Games.jsonl"
+url = "https://huggingface.co/datasets/McAuley-Lab/Amazon-Reviews-2023/resolve/2b6d039ed471f2ba5fd2acb718bf33b0a7e5598e/raw/review_categories/Toys_and_Games.jsonl"
+size = 7316094780
+sha256 = "2e6157468ea97963098fe6b14749eda8d16a4443e718dcf6cbd0726c781fd938"
+
+[meta]
+path = "raw/meta_categories/meta_Toys_and_Games.jsonl"
+url = "https://huggingface.co/datasets/McAuley-Lab/Amazon-Reviews-2023/resolve/2b6d039ed471f2ba5fd2acb718bf33b0a7e5598e/raw/meta_categories/meta_Toys_and_Games.jsonl"
+size = 2637909430
+sha256 = "caca4bc34518426d45e2924d1042923d9d3cd89eb69f4daeb0b3a9c87e278a9a"
+
+[preparation]
+min_rating = 4
+validation_start = 2022-01-01T00:00:00Z
+test_start = 2023-01-01T00:00:00Z
