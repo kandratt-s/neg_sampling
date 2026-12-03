@@ -3,7 +3,7 @@
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .configs import DatasetConfig
+from .configs import DatasetConfig, dataset_path, load_dataset
 
 
 @dataclass(frozen=True)
@@ -18,7 +18,6 @@ class Downloaded:
 class Events:
     dataset: DatasetConfig
     events: Path
-    from_dataset: bool
 
 
 @dataclass(frozen=True)
@@ -29,54 +28,30 @@ class Split:
     test: Path
     validation_start: int
     test_start: int
-    from_dataset: bool
-
-    @property
-    def timestamp(self):
-        return self.test_start
-
-
-@dataclass(frozen=True)
-class ExperimentRecipe:
-    dataset: DatasetConfig
-    model: str
-    model_config: Path
-    timestamp: int | None
-    min_rating: int | float
-    training: dict = field(default_factory=dict)
-    validation_start: int | None = None
-    mode: str = "train"
-    input_versions: dict = field(default_factory=dict)
-
-    @property
-    def test_start(self):
-        return self.timestamp
 
 
 @dataclass(frozen=True)
 class ModelInput:
-    source: Split | Path
     data: Path
-    users: Path
-    items: Path
-    recipe: ExperimentRecipe
-    training_files: tuple[Path, ...]
+    min_rating: int | float
 
     @property
-    def train(self):
-        return self.training_files[0]
+    def users(self):
+        return self.data.with_name("users.parquet")
 
     @property
-    def matrix(self):
-        return self.data if self.recipe.model in ("als", "item_knn") else None
-
-    @property
-    def min_rating(self):
-        return self.recipe.min_rating
+    def items(self):
+        return self.data.with_name("items.parquet")
 
 
-@dataclass(frozen=True)
-class TrainingRun:
-    prepared: ModelInput
-    recipe: ExperimentRecipe
-    result: object
+def dataset_for(source, dataset):
+    """Использовать конфиг предыдущего этапа или явно указанный конфиг."""
+    if isinstance(source, (Downloaded, Events, Split)):
+        if dataset is not None:
+            path = dataset.path if isinstance(dataset, DatasetConfig) else dataset_path(dataset)
+            if path != source.dataset.path:
+                raise ValueError("Переданный датасет не совпадает с происхождением входа")
+        return source.dataset
+    if dataset is None:
+        raise ValueError("Укажите dataset с именем датасета или путём к TOML")
+    return load_dataset(dataset)

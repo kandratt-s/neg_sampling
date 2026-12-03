@@ -8,22 +8,10 @@ from contextlib import ExitStack
 from pathlib import Path
 from stat import S_IMODE
 
-from .configs import config_locks, cutoff_ms, cutoff_toml, parse_dataset, parse_model, rating_threshold, split_boundaries
-from .results import ExperimentRecipe, ModelInput, Split, TrainingRun
-
-
-def _selected_recipe(selection):
-    if isinstance(selection, ExperimentRecipe):
-        return selection
-    prepared = selection.prepared if isinstance(selection, TrainingRun) else selection
-    if not isinstance(prepared, ModelInput):
-        raise TypeError("Ожидается результат подготовки, тренировки или явный ExperimentRecipe")
-    if not isinstance(prepared.source, Split) or not prepared.source.from_dataset:
-        raise ValueError(
-            "Происхождение данных неизвестно. Для воспроизведения укажите в явном рецепте "
-            "TOML датасета с исходниками и обе границы, дающие тот же обучающий корпус."
-        )
-    return selection.recipe
+from .configs import (
+    config_locks, cutoff_ms, cutoff_toml, load_dataset, load_model, parse_dataset, parse_model,
+    rating_threshold, split_boundaries,
+)
 
 
 def _same_value(left, right):
@@ -108,14 +96,15 @@ def _commit(drafts):
             raise
 
 
-def save_defaults(selection):
-    """Сохранить выбранный рецепт и вернуть изменения {путь: {ключ: (было, стало)}}."""
+def save_defaults(dataset, model_config, *, validation_start, test_start, min_rating, training):
+    """Записать явные настройки и вернуть изменения {путь: {ключ: (было, стало)}}."""
     import tomlkit
 
-    recipe = _selected_recipe(selection)
-    boundaries = split_boundaries({}, validation_start=recipe.validation_start, test_start=recipe.test_start)
-    threshold = rating_threshold({}, recipe.min_rating)
-    dataset_path, model_path = recipe.dataset.path, recipe.model_config
+    selected_dataset = load_dataset(dataset)
+    selected_model = load_model(model_config)
+    boundaries = split_boundaries({}, validation_start=validation_start, test_start=test_start)
+    threshold = rating_threshold({}, min_rating)
+    dataset_path, model_path = selected_dataset.path, selected_model.path
     if dataset_path == model_path:
         raise ValueError("Нужны отдельные TOML датасета и модели")
 
@@ -125,9 +114,9 @@ def save_defaults(selection):
         documents = {path: tomlkit.parse(original.decode()) for path, original in originals.items()}
         dataset = parse_dataset(dataset_path, parsed[dataset_path])
         source_keys = ("root", "reviews", "meta")
-        if any(dataset.options.get(key) != recipe.dataset.options.get(key) for key in source_keys):
+        if any(dataset.options.get(key) != selected_dataset.options.get(key) for key in source_keys):
             raise ValueError(f"Исходники в {dataset_path} изменились после подготовки выбранного рецепта")
-        if parse_model(model_path, parsed[model_path]).name != recipe.model:
+        if parse_model(model_path, parsed[model_path]).name != selected_model.name:
             raise ValueError(f"{model_path}: модель конфига изменилась после подготовки рецепта")
 
         preparation = {"min_rating": threshold}
@@ -142,7 +131,7 @@ def save_defaults(selection):
             dataset_path: _patch(documents[dataset_path], parsed[dataset_path],
                                  ("preparation",), preparation, tomlkit),
             model_path: _patch(documents[model_path], parsed[model_path],
-                               ("datasets", dataset.name, "training"), recipe.training, tomlkit),
+                               ("datasets", dataset.name, "training"), training, tomlkit),
         }
         changed = {path: updates for path, updates in changes.items() if updates}
         drafts = {path: (originals[path], tomlkit.dumps(documents[path]).encode()) for path in changed}
@@ -152,7 +141,7 @@ def save_defaults(selection):
         if split_boundaries(saved_dataset) != boundaries or rating_threshold(saved_dataset) != threshold:
             raise ValueError(f"{dataset_path}: сохранённые значения не воспроизводят параметры подготовки")
         saved_model = parse_model(model_path, resulting[model_path]).training_for(dataset.name)
-        if not _same_value(saved_model, recipe.training):
+        if not _same_value(saved_model, training):
             raise ValueError(f"{model_path}: текущие дефолты обучения несовместимы с выбранным рецептом")
         _commit(drafts)
     return changed

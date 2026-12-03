@@ -6,7 +6,6 @@ import tempfile
 import unittest
 from collections import Counter
 from contextlib import redirect_stderr, redirect_stdout
-from dataclasses import replace
 from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
@@ -15,9 +14,10 @@ import numpy as np
 import polars as pl
 from scipy.sparse import load_npz
 
-from pipeline import api, main
+from pipeline import als, download, item_knn, main, popularity, split, transform
 from pipeline.tools import artifacts, defaults
 from pipeline.tools.configs import load_model, read_toml
+from pipeline.tools.defaults import save_defaults
 from test_pipeline import CUTOFF, INVALID, PROJECT, TEST, TRAIN, VALIDATION, payload, source_config, write_config
 
 
@@ -77,21 +77,22 @@ class ResearchApiTest(unittest.TestCase):
         before_links = [path.readlink() for path in links]
         before_toml = {path: path.read_bytes() for path in (self.books, self.toys, self.model)}
 
-        events = api.transform(api.download(self.books))
-        early = api.split(events, validation_start=VALIDATION, timestamp=CUTOFF)
-        later = api.split(events, validation_start=CUTOFF + 1, test_start=CUTOFF + 2)
-        a = api.als(early, min_rating=4, model_config=self.model)
-        b = api.als(later, min_rating=5, model_config=self.model)
-        counts = api.popularity(early, min_rating=4)
-        knn = api.item_knn(early, min_rating=4)
+        events = transform.transform(download.download(self.books))
+        early = split.split(events, validation_start=VALIDATION, timestamp=CUTOFF)
+        later = split.split(events, validation_start=CUTOFF + 1, test_start=CUTOFF + 2)
+        a = als.prepare(early, min_rating=4)
+        b = als.prepare(later, min_rating=5)
+        counts = popularity.prepare(early, min_rating=4)
+        knn = item_knn.prepare(early, min_rating=4)
         with patch.object(pl, "scan_parquet", side_effect=AssertionError("кэш не должен читать Parquet")):
-            again = api.als(api.split(api.transform(api.download(self.books)), validation_start=VALIDATION, timestamp=CUTOFF),
-                            min_rating=4, model_config=self.model)
+            cached_events = transform.transform(download.download(self.books))
+            cached_split = split.split(cached_events, validation_start=VALIDATION, test_start=CUTOFF)
+            again = als.prepare(cached_split, min_rating=4)
         self.assertEqual(again, a)
         self.assertEqual(before_links, [path.readlink() for path in links])
         self.assertEqual(before_toml, {path: path.read_bytes() for path in before_toml})
         self.assertNotEqual(early.train, later.train)
-        self.assertNotEqual(a.matrix, b.matrix)
+        self.assertNotEqual(a.data, b.data)
         for actual, expected in ((events.events, TRAIN + TEST), (early.train, TRAIN), (early.test, TEST),
                                  (early.validation, []), (later.train, TRAIN + TEST[:1]),
                                  (later.validation, TEST[1:]), (later.test, [])):
@@ -99,30 +100,29 @@ class ResearchApiTest(unittest.TestCase):
         self.assertEqual(pl.read_parquet(counts.data).rows(), [("x", 2), ("y", 0), ("z", 0)])
         self.assertEqual(pl.read_parquet(a.users).rows(), [("a", 0), ("b", 1)])
         self.assertEqual(pl.read_parquet(a.items).rows(), [("x", 0), ("y", 1), ("z", 2)])
-        np.testing.assert_array_equal(load_npz(a.matrix).toarray(), [[1, 0, 0], [1, 0, 0]])
-        np.testing.assert_array_equal(load_npz(b.matrix).toarray(), [[0, 0, 0, 0], [0, 1, 0, 0], [0, 0, 0, 0]])
-        np.testing.assert_array_equal(load_npz(knn.matrix).toarray(), load_npz(a.matrix).toarray().T)
+        np.testing.assert_array_equal(load_npz(a.data).toarray(), [[1, 0, 0], [1, 0, 0]])
+        np.testing.assert_array_equal(load_npz(b.data).toarray(), [[0, 0, 0, 0], [0, 1, 0, 0], [0, 0, 0, 0]])
+        np.testing.assert_array_equal(load_npz(knn.data).toarray(), load_npz(a.data).toarray().T)
 
-        def trainer(prepared, *, factors):
-            self.assertEqual(prepared.matrix, a.matrix)
-            return factors
-
-        self.assertEqual(api.train(a, trainer).result, 24)
-        chosen = api.train(a, trainer, factors=64)
-        self.assertEqual(chosen.result, 64)
-        updates = api.save_defaults(chosen)
+        model_config = load_model(self.model)
+        params = model_config.training_for(early.dataset.name)
+        self.assertEqual(params, {"factors": 24})
+        params["factors"] = 64
+        chosen = dict(validation_start=early.validation_start, test_start=early.test_start,
+                      min_rating=a.min_rating, training=params)
+        updates = save_defaults(early.dataset, model_config, **chosen)
         self.assertEqual(updates[self.books]["preparation.min_rating"], (2, 4))
         for name, value in (("validation_start", VALIDATION), ("test_start", CUTOFF)):
             self.assertIn(f"preparation.{name}", updates[self.books])
             self.assertEqual(int(updates[self.books][f"preparation.{name}"][1].timestamp() * 1000), value)
         self.assertEqual(updates[self.model]["datasets.books.training.factors"], (24, 64))
-        self.assertEqual(api.save_defaults(chosen), {})
+        self.assertEqual(save_defaults(early.dataset, model_config, **chosen), {})
         self.assertIn("min_rating = 4 # Порог".encode(), self.books.read_bytes())
         self.assertIn("test_start = 2023-01-01T00:00:00Z # Граница".encode(), self.books.read_bytes())
         self.assertIn("factors = 64 # Для Books".encode(), self.model.read_bytes())
         for path in (self.books, self.model):
             self.assertEqual(path.read_bytes().split(b"[notes]", 1)[1], before_toml[path].split(b"[notes]", 1)[1])
-        self.assertEqual(read_toml(self.books)["reviews"], a.recipe.dataset.options["reviews"])
+        self.assertEqual(read_toml(self.books)["reviews"], early.dataset.options["reviews"])
         self.assertEqual(before_toml[self.toys], self.toys.read_bytes())
         self.assertEqual(load_model(self.model).training_for("toys"), {"factors": 48})
         self.assertEqual(read_toml(self.model)["training"], {"factors": 32})
@@ -133,60 +133,42 @@ class ResearchApiTest(unittest.TestCase):
         self.assertEqual(alias_als.resolve(), a.data.parent)
         self.assertEqual(artifacts.read_json(alias_split / "manifest.json")["recipe"]["test_start"], CUTOFF)
         self.assertEqual(artifacts.read_json(alias_als / "manifest.json")["recipe"]["min_rating"], 4)
-        self.assertEqual(pl.read_parquet(alias_split / "train.parquet").rows(), pl.read_parquet(a.train).rows())
+        self.assertEqual(pl.read_parquet(alias_split / "train.parquet").rows(), pl.read_parquet(early.train).rows())
         self.assertEqual(pl.read_parquet(alias_als / "users.parquet").rows(), pl.read_parquet(a.users).rows())
         self.assertEqual(pl.read_parquet(alias_als / "items.parquet").rows(), pl.read_parquet(a.items).rows())
-        np.testing.assert_array_equal(load_npz(alias_als / "user_items.npz").toarray(), load_npz(a.matrix).toarray())
-        final = api.als(early, mode="final", min_rating=4, model_config=self.model)
-        self.assertEqual(api.save_defaults(api.train(final, lambda data, *, factors: factors, factors=64)), {})
-        self.assertNotIn("готово", self.cli(self.books, self.model, "--mode", "final"))
-        self.assertEqual(artifacts.latest(self.root / "model_inputs/als/final", "books").resolve(),
-                         final.data.parent)
+        np.testing.assert_array_equal(load_npz(alias_als / "user_items.npz").toarray(), load_npz(a.data).toarray())
         published = [path.readlink() for path in links]
         fresh = self.fresh_process("-c", """
 from pathlib import Path
 import sys
-from unittest.mock import patch
-from pipeline import api, main
+from pipeline import main
+from pipeline.tools.configs import load_model
 
-original = api.als
-model_path = Path(sys.argv.pop(1))
-
-def inspect(*args, **kwargs):
-    prepared = original(*args, **kwargs)
-    assert prepared.recipe.model_config == model_path
-    trained = api.train(prepared, lambda data, *, factors: factors)
-    print(f'{prepared.recipe.dataset.name} received {trained.result}')
-    return prepared
-
-with patch.object(api, 'als', inspect):
-    assert main.main() == 0
+config = load_model(Path(sys.argv.pop(1)))
+for name in ("books", "toys"):
+    print(f'{name} received {config.training_for(name)["factors"]}')
+assert main.main() == 0
 """, self.model)
         self.assertIn("books received 64", fresh)
         self.assertIn("toys received 48", fresh)
         self.assertEqual(published, [path.readlink() for path in links])
         self.assertNotIn("готово", fresh)
 
-    def test_local_train_and_explicit_recipe(self):
-        events = api.transform(api.download(self.books))
-        early = api.split(events, validation_start=VALIDATION, timestamp=CUTOFF)
-        a = api.als(early, min_rating=4, model_config=self.model)
-        self.assertEqual(api.save_defaults(a)[self.books]["preparation.min_rating"], (2, 4))
+    def test_local_train_and_explicit_defaults(self):
+        events = transform.transform(download.download(self.books))
+        early = split.split(events, validation_start=VALIDATION, timestamp=CUTOFF)
+        a = als.prepare(early, min_rating=4)
         train = self.base / "my_train.parquet"
-        shutil.copyfile(a.train, train)
+        shutil.copyfile(early.train, train)
         shutil.rmtree(self.root / "raw")
         early.test.unlink()
         early.validation.unlink()
-        local = api.als(train, dataset=self.books, model_config=self.model)
-        np.testing.assert_array_equal(load_npz(local.matrix).toarray(), load_npz(a.matrix).toarray())
-
-        with self.assertRaisesRegex(ValueError, "mode=final нужен трёхчастный Split"):
-            api.als(train, dataset=self.books, model_config=self.model, mode="final")
-        with self.assertRaisesRegex(ValueError, "Происхождение данных неизвестно"):
-            api.save_defaults(local)
-        with self.assertRaisesRegex(ValueError, "validation_start"):
-            api.save_defaults(local.recipe)
-        api.save_defaults(replace(local.recipe, validation_start=VALIDATION, timestamp=CUTOFF))
+        local = als.prepare(train, dataset=self.books, min_rating=a.min_rating)
+        np.testing.assert_array_equal(load_npz(local.data).toarray(), load_npz(a.data).toarray())
+        model_config = load_model(self.model)
+        updates = save_defaults(self.books, model_config, validation_start=VALIDATION, test_start=CUTOFF,
+                                min_rating=a.min_rating, training=model_config.training_for("books"))
+        self.assertEqual(updates[self.books]["preparation.min_rating"], (2, 4))
         result = self.fresh_process(self.project / "pipeline/als.py", self.books, self.model,
                                     "--train", train, "--min-rating", "5")
         self.assertIn("als/train/books: готово", result)
@@ -194,9 +176,8 @@ with patch.object(api, 'als', inspect):
         np.testing.assert_array_equal(load_npz(alias / "user_items.npz").toarray(), [[0, 0, 0], [1, 0, 0]])
 
     def test_failed_save_restores_pair(self):
-        a = api.als(api.split(api.transform(api.download(self.books)), validation_start=VALIDATION, timestamp=CUTOFF),
-                    min_rating=4, model_config=self.model)
-        chosen = api.train(a, lambda data, *, factors: factors, factors=64)
+        model_config = load_model(self.model)
+        chosen = dict(validation_start=VALIDATION, test_start=CUTOFF, min_rating=4, training={"factors": 64})
         before = {path: path.read_bytes() for path in (self.books, self.model)}
         actual_replace = Path.replace
 
@@ -207,20 +188,21 @@ with patch.object(api, 'als', inspect):
             return actual_replace(path, target)
 
         with patch.object(defaults.Path, "replace", fail_second), self.assertRaisesRegex(OSError, "отката"):
-            api.save_defaults(chosen)
+            save_defaults(self.books, model_config, **chosen)
         self.assertEqual(before, {path: path.read_bytes() for path in before})
         with patch.object(defaults, "_commit") as commit:
             with self.assertRaises(ValueError):
-                api.save_defaults(replace(chosen.recipe, training={"factors": None}))
+                save_defaults(self.books, model_config, **(chosen | {"training": {"factors": None}}))
             commit.assert_not_called()
         self.assertEqual(before, {path: path.read_bytes() for path in before})
 
-    def test_two_model_configs_keep_their_own_settings(self):
+    def test_two_model_configs_share_preparation(self):
         another = self.model.with_name("another.toml")
         another.write_text('model = "als"\n[training]\nfactors = 96\n')
-        with patch.object(api, "als", wraps=api.als) as prepare:
+        with patch.object(als, "prepare", wraps=als.prepare) as prepare:
             folders = main.run_pipeline(self.books, [self.model, another])
         self.assertEqual(list(folders), [str(self.model), str(another)])
         self.assertEqual(len(set(folders.values())), 1)
-        settings = [call.kwargs["model_config"].training_for("books") for call in prepare.call_args_list]
-        self.assertEqual(settings, [{"factors": 24}, {"factors": 96}])
+        prepare.assert_called_once()
+        self.assertEqual(load_model(self.model).training_for("books"), {"factors": 24})
+        self.assertEqual(load_model(another).training_for("books"), {"factors": 96})

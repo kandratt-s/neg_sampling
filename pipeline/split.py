@@ -10,9 +10,9 @@ import polars as pl
 
 from pipeline.tools.artifacts import input_version, latest, materialize
 from pipeline.tools.cli import run_cli
-from pipeline.tools.configs import load_dataset, split_boundaries
+from pipeline.tools.configs import split_boundaries
 from pipeline.tools.files import read_json
-from pipeline.tools.results import Split
+from pipeline.tools.results import Events, Split, dataset_for
 from pipeline.transform import EVENT_SCHEMA
 
 
@@ -34,43 +34,46 @@ def write_split(event_path, work, validation_start, test_start):
         events.filter(predicate).sink_parquet(work / name, engine="streaming")
 
 
-def build_split(dataset, events, validation_start, test_start, *, publish=False):
-    source, signature, version_of_events = input_version(events, "transform")
+def split(source=None, *, dataset=None, validation_start=None, test_start=None, timestamp=None, publish=False):
+    """Разбить Events, локальный или опубликованный Parquet по двум границам в Unix-миллисекундах."""
+    config = dataset_for(source, dataset)
+    validation_start, test_start = split_boundaries(config.options, validation_start=validation_start,
+                                                    test_start=test_start, timestamp=timestamp)
+    if source is None:
+        source = latest(config.root / "transform", config.name) / "events.parquet"
+    events = source.events if isinstance(source, Events) else Path(source)
+    events, signature, version_of_events = input_version(events, "transform")
     recipe = {"version": SPLIT_VERSION, "events": version_of_events,
               "validation_start": validation_start, "test_start": test_start, "timestamp": test_start,
               "polars": pl.__version__}
-    return materialize(dataset.root / "split", dataset.name, recipe, SPLIT_FILES,
-                       lambda work: write_split(source, work, validation_start, test_start),
-                       {source: signature}, publish=publish)
-
-
-def split_result(dataset, folder, validation_start, test_start, *, from_dataset=False):
+    folder = materialize(config.root / "split", config.name, recipe, SPLIT_FILES,
+                         lambda work: write_split(events, work, validation_start, test_start),
+                         {events: signature}, publish=publish)
     train, validation, test = (folder / name for name in SPLIT_FILES)
-    return Split(dataset, train, validation, test, validation_start, test_start, from_dataset)
+    return Split(config, train, validation, test, validation_start, test_start)
 
 
-def published_split(dataset):
-    folder = latest(dataset.root / "split", dataset.name).resolve()
-    if not folder.is_dir():
-        raise FileNotFoundError(f"Нет входного файла: {folder / 'train.parquet'}. Сначала запустите pipeline.split.")
-    manifest = read_json(folder / "manifest.json")
-    recipe, files = manifest.get("recipe"), manifest.get("files")
-    if (not isinstance(recipe, dict) or recipe.get("version") != SPLIT_VERSION
-            or not isinstance(files, dict) or set(files) != set(SPLIT_FILES)):
-        raise ValueError(f"{folder}: нужен трёхчастный split. Повторно запустите pipeline.split.")
-    bounds = split_boundaries({}, validation_start=recipe.get("validation_start"), test_start=recipe.get("test_start"))
-    return split_result(dataset, folder, *bounds)
-
-
-def prepare(config_path, *, events=None, validation_start=None, test_start=None, timestamp=None):
-    from pipeline.api import split
-
-    dataset = load_dataset(config_path)
-    if events is None:
-        events = latest(dataset.root / "transform", dataset.name) / "events.parquet"
-    return split(events, dataset=dataset, validation_start=validation_start, test_start=test_start,
-                 timestamp=timestamp, publish=True).train.parent
+def train_path(source, dataset):
+    """Взять train из Split, явного пути или опубликованного разбиения."""
+    if isinstance(source, Split):
+        return source.train
+    published = source is None
+    if published:
+        source = latest(dataset.root / "split", dataset.name) / "train.parquet"
+    path = Path(source).resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"Нет входного файла: {path}. Сначала запустите pipeline.split.")
+    manifest = read_json(path.parent / "manifest.json")
+    recipe = manifest.get("recipe", {})
+    if published or (isinstance(recipe, dict) and "events" in recipe):
+        files = manifest.get("files")
+        if (not isinstance(recipe, dict) or recipe.get("version") != SPLIT_VERSION
+                or not isinstance(files, dict) or set(files) != set(SPLIT_FILES)):
+            raise ValueError(f"{path}: нужен train из трёхчастного split. Повторно запустите pipeline.split.")
+        if path.name != "train.parquet":
+            raise ValueError(f"{path}: для подготовки входов нужен train.parquet")
+    return path
 
 
 if __name__ == "__main__":
-    raise SystemExit(run_cli(__doc__, prepare, cutoff=True, input_arg="events"))
+    raise SystemExit(run_cli(__doc__, split, cutoff=True, input_arg="events"))

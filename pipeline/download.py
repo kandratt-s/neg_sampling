@@ -15,7 +15,9 @@ if not __package__:  # python pipeline/download.py
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from pipeline.tools.cli import run_cli
+from pipeline.tools.configs import load_dataset
 from pipeline.tools.files import file_signature, locked, read_json, sha256, write_json
+from pipeline.tools.results import Downloaded
 
 
 CHUNK_SIZE = 64 * 1024**2
@@ -259,18 +261,13 @@ def ensure_file(root, source):
     return path
 
 
-def download_dataset(root, config):
-    """Подготовить локальные файлы и зафиксировать проверенную версию отзывов."""
-    reviews, signature = _ensure_file(root, config["reviews"])
-    meta = ensure_file(root, config["meta"]) if "meta" in config else None
-    return reviews, meta, signature
-
-
-def prepare(config_path):
-    from pipeline.api import download
-
-    return download(config_path).reviews
+def download(dataset):
+    """Проверить или скачать исходники и зафиксировать проверенную версию отзывов."""
+    config = load_dataset(dataset)
+    reviews, signature = _ensure_file(config.root, config.options["reviews"])
+    meta = ensure_file(config.root, config.options["meta"]) if "meta" in config.options else None
+    return Downloaded(config, reviews, meta, signature)
 
 
 if __name__ == "__main__":
-    raise SystemExit(run_cli(__doc__, prepare))
+    raise SystemExit(run_cli(__doc__, download))

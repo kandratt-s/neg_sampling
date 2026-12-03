@@ -10,6 +10,7 @@ import polars as pl
 
 from pipeline.tools.artifacts import input_version, materialize
 from pipeline.tools.cli import run_cli
+from pipeline.tools.results import Downloaded, Events, dataset_for
 
 
 EVENTS_VERSION = 1
@@ -38,25 +39,23 @@ def write_events(raw, work):
     )
 
 
-def build_events(dataset, raw, *, publish=False, expected_signature=None):
-    source, signature, version_of_raw = input_version(raw, "download")
-    if expected_signature is not None and signature != expected_signature:
-        raise RuntimeError(f"Исходник изменился после download: {source}")
+def transform(source=None, *, dataset=None, publish=False):
+    """Сохранить отзывы из Downloaded, локального JSONL или пути из TOML."""
+    config = dataset_for(source, dataset)
+    if source is None:
+        from pipeline.download import raw_path
+
+        source = raw_path(config.root, config.options["reviews"]["path"])
+    downloaded = source if isinstance(source, Downloaded) else None
+    raw = downloaded.reviews if downloaded is not None else Path(source)
+    raw, signature, version_of_raw = input_version(raw, "download")
+    if downloaded is not None and signature != downloaded.review_signature:
+        raise RuntimeError(f"Исходник изменился после download: {raw}")
     recipe = {"version": EVENTS_VERSION, "reviews": version_of_raw, "polars": pl.__version__}
-    return materialize(dataset.root / "transform", dataset.name, recipe, ("events.parquet",),
-                       lambda work: write_events(source, work), {source: signature}, publish=publish)
-
-
-def prepare(config_path, *, raw=None):
-    from pipeline.api import transform
-    from pipeline.download import raw_path
-    from pipeline.tools.configs import load_dataset
-
-    dataset = load_dataset(config_path)
-    if raw is None:
-        raw = raw_path(dataset.root, dataset.options["reviews"]["path"])
-    return transform(raw, dataset=dataset, publish=True).events.parent
+    folder = materialize(config.root / "transform", config.name, recipe, ("events.parquet",),
+                         lambda work: write_events(raw, work), {raw: signature}, publish=publish)
+    return Events(config, folder / "events.parquet")
 
 
 if __name__ == "__main__":
-    raise SystemExit(run_cli(__doc__, prepare, input_arg="raw"))
+    raise SystemExit(run_cli(__doc__, transform, input_arg="raw"))

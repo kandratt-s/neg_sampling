@@ -17,9 +17,9 @@ import numpy as np
 import polars as pl
 from scipy.sparse import isspmatrix_csr, load_npz
 
-from pipeline import als, api, download, item_knn, main, popularity, split, transform
+from pipeline import als, download, item_knn, main, popularity, split, transform
 from pipeline.tools import artifacts, files as file_tools, model_inputs
-from pipeline.tools.cli import read_config
+from pipeline.tools.configs import load_dataset
 
 
 PROJECT = Path(__file__).resolve().parents[1]
@@ -208,22 +208,22 @@ class PipelineTest(unittest.TestCase):
         self.assertFalse(partial.exists())
 
     def test_stages_check_their_own_input(self):
-        for function, error in ((transform.prepare, "jsonl.*pipeline.download"),
-                                (split.prepare, "events.parquet.*pipeline.transform"),
+        for function, error in ((transform.transform, "jsonl.*pipeline.download"),
+                                (split.split, "events.parquet.*pipeline.transform"),
                                 (als.prepare, "train.parquet.*pipeline.split")):
             with self.subTest(error=error), self.assertRaisesRegex(FileNotFoundError, error):
-                function(self.config)
+                function(dataset=self.config)
         self.raw.parent.mkdir(parents=True)
         self.raw.write_bytes(self.origin.read_bytes())
         with patch.object(download, "ensure_file", side_effect=AssertionError):
-            event = transform.prepare(self.config) / "events.parquet"
+            event = transform.transform(dataset=self.config, publish=True).events
         self.assertTrue(event.is_file())
         self.assertFalse(self.journal.exists())
         self.assertFalse((self.root / "split").exists())
 
         raw_changed = payload(TRAIN + [("cold-user", "cold-item", 2, CUTOFF), TEST[1]] + INVALID)
         replace_same_size(self.raw, raw_changed)
-        new_event = transform.prepare(self.config) / "events.parquet"
+        new_event = transform.transform(dataset=self.config, publish=True).events
         self.assertNotEqual(new_event, event)
         self.assertEqual(pl.read_parquet(new_event).tail(2)["rating"].to_list(), [2, 5])
 
@@ -259,7 +259,7 @@ class PipelineTest(unittest.TestCase):
             self.assertEqual(set(zip(*matrix.nonzero())), coordinates)
             self.assertEqual(matrix.data.tolist(), [1, 1])
 
-    def test_boundaries_and_model_inputs_in_each_mode(self):
+    def test_boundaries_and_train_only_model_inputs(self):
         val = [("c", "w", 4, VALIDATION), ("c", "w", 4, VALIDATION),
                ("a", "x", 1, VALIDATION), ("b", "z", 5, VALIDATION + 1),
                ("d", "v", 1, CUTOFF - 1), ("c", "x", 4, CUTOFF - 1)]
@@ -268,14 +268,13 @@ class PipelineTest(unittest.TestCase):
 
         def build(current):
             pl.DataFrame(current, schema=SCHEMA, orient="row").write_parquet(path)
-            return api.split(path, dataset=self.config, validation_start=VALIDATION, test_start=CUTOFF)
+            return split.split(path, dataset=self.config, validation_start=VALIDATION, test_start=CUTOFF)
 
-        def prepare(holdout, mode):
-            return {name: getattr(api, name)(holdout, mode=mode) for name in main.MODEL_STAGES}
+        def prepare(holdout):
+            return {name: stage.prepare(holdout) for name, stage in main.MODEL_STAGES.items()}
 
         holdout = build(rows)
-        self.assertEqual((holdout.validation_start, holdout.test_start, holdout.timestamp),
-                         (VALIDATION, CUTOFF, CUTOFF))
+        self.assertEqual((holdout.validation_start, holdout.test_start), (VALIDATION, CUTOFF))
         combined = Counter()
         for file, expected in ((holdout.train, TRAIN), (holdout.validation, val), (holdout.test, TEST)):
             actual = pl.read_parquet(file)
@@ -287,43 +286,30 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual({key: versions["recipe"][key] for key in ("validation_start", "test_start", "timestamp")},
                          {"validation_start": VALIDATION, "test_start": CUTOFF, "timestamp": CUTOFF})
 
-        tuning, final = prepare(holdout, "train"), prepare(holdout, "final")
-        for mode, prepared, users, items, counts, matrix in (
-            ("train", tuning, ["a", "b"], ["x", "y", "z"], [2, 0, 0], [[1, 0, 0], [1, 0, 0]]),
-            ("final", final, ["a", "b", "c", "d"], ["v", "w", "x", "y", "z"], [0, 1, 3, 0, 1],
-             [[0, 0, 1, 0, 0], [0, 0, 1, 0, 1], [0, 1, 1, 0, 0], [0, 0, 0, 0, 0]]),
-        ):
-            training_files = (holdout.train, holdout.validation) if mode == "final" else (holdout.train,)
-            expected_versions = {file.stem: {"sha256": versions["files"][file.name]["sha256"]}
-                                 for file in training_files}
-            for ready in prepared.values():
-                self.assertEqual(ready.training_files, training_files)
-                self.assertEqual(ready.recipe.mode, mode)
-                self.assertEqual(ready.recipe.input_versions, expected_versions)
-                manifest = artifacts.read_json(ready.data.parent / "manifest.json")["recipe"]
-                self.assertEqual((manifest["mode"], manifest["inputs"]), (mode, expected_versions))
-                self.assertEqual(pl.read_parquet(ready.users).rows(), list(zip(users, range(len(users)))))
-                self.assertEqual(pl.read_parquet(ready.items).rows(), list(zip(items, range(len(items)))))
-            popularity = pl.read_parquet(prepared["popularity"].data)
-            self.assertEqual(popularity.rows(), list(zip(items, counts)))
-            np.testing.assert_array_equal(load_npz(prepared["als"].matrix).toarray(), matrix)
-            np.testing.assert_array_equal(load_npz(prepared["item_knn"].matrix).toarray(), np.array(matrix).T)
+        prepared = prepare(holdout)
+        expected_versions = {"train": {"sha256": versions["files"]["train.parquet"]["sha256"]}}
+        for ready in prepared.values():
+            manifest = artifacts.read_json(ready.data.parent / "manifest.json")["recipe"]
+            self.assertEqual(manifest["inputs"], expected_versions)
+            self.assertEqual(pl.read_parquet(ready.users).rows(), [("a", 0), ("b", 1)])
+            self.assertEqual(pl.read_parquet(ready.items).rows(), [("x", 0), ("y", 1), ("z", 2)])
+        self.assertEqual(pl.read_parquet(prepared["popularity"].data).rows(), [("x", 2), ("y", 0), ("z", 0)])
+        matrix = np.array([[1, 0, 0], [1, 0, 0]])
+        np.testing.assert_array_equal(load_npz(prepared["als"].data).toarray(), matrix)
+        np.testing.assert_array_equal(load_npz(prepared["item_knn"].data).toarray(), matrix.T)
 
         def outputs(prepared):
             return {name: result.data for name, result in prepared.items()}
 
         changed_val = build([*rows, ("val-only", "new", 5, VALIDATION)])
-        self.assertEqual(outputs(prepare(changed_val, "train")), outputs(tuning))
-        updated_final = outputs(prepare(changed_val, "final"))
-        self.assertTrue(all(updated_final[name] != final[name].data for name in final))
         changed_test = build([*rows, ("test-only", "new", 5, CUTOFF)])
-        for mode, previous in (("train", tuning), ("final", final)):
+        for changed in (changed_val, changed_test):
             with patch.object(pl, "scan_parquet", side_effect=AssertionError("кэш не должен читать Parquet")):
-                self.assertEqual(outputs(prepare(changed_test, mode)), outputs(previous))
+                self.assertEqual(outputs(prepare(changed)), outputs(prepared))
         self.assertEqual(Counter(pl.read_parquet(holdout.validation).rows()), Counter(val))
 
     def test_split_rejects_missing_invalid_and_conflicting_boundaries(self):
-        events = api.transform(api.download(self.config))
+        events = transform.transform(download.download(self.config))
         for overrides, message in (
             ({"validation_start": CUTOFF}, "validation_start < test_start"),
             ({"validation_start": CUTOFF + 1}, "validation_start < test_start"),
@@ -331,21 +317,21 @@ class PipelineTest(unittest.TestCase):
             ({"test_start": True}, "Unix в миллисекундах"),
         ):
             with self.subTest(overrides=overrides), self.assertRaisesRegex(ValueError, message):
-                api.split(events, **overrides)
-        self.assertEqual(api.split(events, test_start=CUTOFF, timestamp=CUTOFF).test_start, CUTOFF)
+                split.split(events, **overrides)
+        self.assertEqual(split.split(events, test_start=CUTOFF, timestamp=CUTOFF).test_start, CUTOFF)
 
         for name in ("validation_start", "test_start"):
             original = self.config.read_text()
             self.config.write_text("".join(line for line in original.splitlines(keepends=True)
                                            if not line.startswith(f"{name} = ")))
             with self.subTest(missing=name), self.assertRaisesRegex(ValueError, f"preparation.{name}"):
-                api.split(events.events, dataset=self.config)
+                split.split(events.events, dataset=self.config)
             self.config.write_text(original)
         self.config.write_text(original.replace(f"validation_start = {VALIDATION}",
                                                 "validation_start = 2022-01-01T00:00:00"))
         with self.assertRaisesRegex(ValueError, "часовой пояс"):
-            api.split(events.events, dataset=self.config)
-        self.assertEqual(api.split(events.events, dataset=self.config, validation_start=VALIDATION).test_start, CUTOFF)
+            split.split(events.events, dataset=self.config)
+        self.assertEqual(split.split(events.events, dataset=self.config, validation_start=VALIDATION).test_start, CUTOFF)
 
     def test_old_split_and_model_artifacts_do_not_supply_new_inputs(self):
         previous = self.root / "legacy_split"
@@ -360,37 +346,34 @@ class PipelineTest(unittest.TestCase):
         old_model = self.root / "legacy_als"
         old_model.mkdir()
         artifacts.update_link(self.latest("model_inputs/als"), old_model)
-        for kwargs in ({}, {"train": train}, {"mode": "final"}):
+        for kwargs in ({}, {"source": train}):
             with self.subTest(kwargs=kwargs), self.assertRaisesRegex(ValueError, "трёхчастн"):
-                als.prepare(self.config, **kwargs)
+                als.prepare(dataset=self.config, **kwargs)
         self.assertFalse(self.latest("model_inputs/als/train").exists())
-        self.assertFalse(self.latest("model_inputs/als/final").exists())
 
-        defaults = main.run_pipeline(self.config)
-        finals = main.run_pipeline(self.config, mode="final")
+        folders = main.run_pipeline(self.config)
         self.assertEqual(self.latest("model_inputs/als").resolve(), old_model)
-        for name in defaults:
-            self.assertEqual(self.latest(f"model_inputs/{name}/train").resolve(), defaults[name])
-            self.assertEqual(self.latest(f"model_inputs/{name}/final").resolve(), finals[name])
-            self.assertNotEqual(defaults[name], finals[name])
-        with self.assertRaisesRegex(ValueError, "нужен train.parquet"):
-            als.prepare(self.config, train=self.latest("split") / "test.parquet")
+        for name, folder in folders.items():
+            self.assertEqual(self.latest(f"model_inputs/{name}/train").resolve(), folder)
+        for part in ("validation", "test"):
+            with self.subTest(part=part), self.assertRaisesRegex(ValueError, "нужен train.parquet"):
+                als.prepare(self.latest("split") / f"{part}.parquet", dataset=self.config)
 
-    def test_validation_change_during_final_build_preserves_alias(self):
-        final = main.run_pipeline(self.config, mode="final")
-        alias = self.latest("model_inputs/als/final")
+    def test_train_change_during_build_preserves_alias(self):
+        folders = main.run_pipeline(self.config)
+        alias = self.latest("model_inputs/als/train")
         split_folder = self.latest("split").resolve()
         write_axes = model_inputs.write_axes
 
-        def modify_validation(events, work):
+        def modify_train(events, work):
             axes = write_axes(events, work)
-            (split_folder / "validation.parquet").touch()
+            (split_folder / "train.parquet").touch()
             return axes
 
-        with patch.object(model_inputs, "write_axes", side_effect=modify_validation):
-            with self.assertRaisesRegex(RuntimeError, "изменился во время подготовки.*validation.parquet"):
-                als.prepare(self.config, mode="final", min_rating=5)
-        self.assertEqual(alias.resolve(), final["als"])
+        with patch.object(model_inputs, "write_axes", side_effect=modify_train):
+            with self.assertRaisesRegex(RuntimeError, "изменился во время подготовки.*train.parquet"):
+                als.prepare(dataset=self.config, min_rating=5)
+        self.assertEqual(alias.resolve(), folders["als"])
         self.assertTrue((alias / "user_items.npz").is_file())
 
     def test_empty_split_and_train_without_positives(self):
@@ -409,7 +392,7 @@ class PipelineTest(unittest.TestCase):
                 self.assertEqual(load_npz(folders["als"] / "user_items.npz").nnz, 0)
                 table = pl.read_parquet(folders["popularity"] / "popularity.parquet")
                 self.assertEqual(table["popularity"].to_list(), counts)
-        split.prepare(self.config, timestamp=CUTOFF + 20)
+        split.split(dataset=self.config, publish=True, timestamp=CUTOFF + 20)
         test = pl.read_parquet(self.latest("split") / "test.parquet")
         self.assertTrue(test.is_empty())
         self.assertEqual(test.schema, SCHEMA)
@@ -423,7 +406,7 @@ class PipelineTest(unittest.TestCase):
                                  (model_inputs, "write_axes")):
                 stack.enter_context(patch.object(module, name, side_effect=AssertionError(name)))
             self.assertEqual(main.run_pipeline(self.config), folders)
-            self.assertEqual(als.prepare(self.config), folders["als"])
+            self.assertEqual(als.prepare(dataset=self.config, publish=True).data.parent, folders["als"])
 
     def test_repair_and_parameter_changes_only_rebuild_affected_stages(self):
         folders = main.run_pipeline(self.config)
@@ -485,8 +468,6 @@ class PipelineTest(unittest.TestCase):
         folders = main.run_pipeline(self.config)
         shutil.rmtree(self.root / "raw")
         (self.latest("split") / "test.parquet").unlink()
-        final = als.prepare(self.config, mode="final")
-        self.assertEqual(load_npz(final / "user_items.npz").shape, (2, 3))
         (self.latest("split") / "validation.parquet").unlink()
         (folders["item_knn"] / "items.parquet").unlink()
         (folders["als"] / "user_items.npz").unlink()
@@ -500,7 +481,7 @@ class PipelineTest(unittest.TestCase):
             return scan(path, *args, **kwargs)
 
         with patch.object(pl, "scan_parquet", side_effect=check):
-            folder = als.prepare(self.config)
+            folder = als.prepare(dataset=self.config, publish=True).data.parent
         self.assertIn("train.parquet", seen)
         self.assertNotEqual(folder, folders["als"])
         self.assertEqual(load_npz(folder / "user_items.npz").shape, (2, 3))
@@ -515,7 +496,7 @@ class PipelineTest(unittest.TestCase):
             raise RuntimeError("interrupted")
 
         with patch.object(split, "write_split", side_effect=fail), self.assertRaisesRegex(RuntimeError, "interrupted"):
-            split.prepare(self.config, timestamp=CUTOFF + 1)
+            split.split(dataset=self.config, publish=True, timestamp=CUTOFF + 1)
         self.assertEqual(alias.resolve(), previous)
         self.assertTrue((alias / "test.parquet").is_file())
 
@@ -539,10 +520,10 @@ class CliTest(unittest.TestCase):
                              source_config(reviews, f"raw/review_categories/{name}.jsonl"),
                              source_config(meta, f"raw/meta_categories/{name}.jsonl"))
 
-            def cli(*args, cwd=project):
+            def cli(*args, cwd=project, status=0):
                 result = subprocess.run([sys.executable, "-B", *args], cwd=cwd, text=True,
                                         capture_output=True, timeout=30)
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(result.returncode, status, result.stdout + result.stderr)
                 return result.stdout + result.stderr
 
             books, toys = (f"configs/datasets/{name}.toml" for name in ("books", "toys"))
@@ -579,17 +560,9 @@ class CliTest(unittest.TestCase):
                     self.assertIn("пропуск", cli(f"pipeline/{stage}.py", books))
                     self.assertIn("пропуск", cli("-m", f"pipeline.{stage}", books, toys))
 
-            aliases = {model: artifacts.latest(root / f"model_inputs/{model}/train", "books")
-                       for model in main.MODEL_STAGES}
-            before = {model: path.readlink() for model, path in aliases.items()}
-            final = cli("main.py", books, "--mode", "final", "--validation-start", str(VALIDATION),
-                        "--test-start", str(CUTOFF))
-            self.assertEqual(final.count("готово"), 3, final)
-            for model, path in aliases.items():
-                self.assertEqual(path.readlink(), before[model])
-                self.assertTrue(artifacts.latest(root / f"model_inputs/{model}/final", "books").is_dir())
-                self.assertIn(f"{model}/final/books: пропуск",
-                              cli(f"pipeline/{model}.py", books, "--mode", "final"))
+            for entry_point in ("main.py", "pipeline/als.py"):
+                self.assertIn("unrecognized arguments: --mode",
+                              cli(entry_point, books, "--mode", "final", status=2))
 
             single = cli("-m", "pipeline.als", als_config)
             self.assertIn("als/train/beauty", single)
@@ -608,8 +581,9 @@ class LocalDatasetTest(unittest.TestCase):
     def test_prepares_real_reviews(self):
         for name in ("books", "beauty", "toys"):
             with self.subTest(dataset=name):
-                root, config = read_config(PROJECT / f"configs/datasets/{name}.toml")
-                source = root / config["reviews"]["path"]
+                dataset = load_dataset(PROJECT / f"configs/datasets/{name}.toml")
+                config = dataset.options
+                source = dataset.root / config["reviews"]["path"]
                 if not source.is_file():
                     self.skipTest(f"Нет локального файла {source}")
                 with source.open("rb") as stream:
@@ -627,12 +601,11 @@ class LocalDatasetTest(unittest.TestCase):
                                                    ("test_start", rules["test_start"].isoformat()),
                                                    ("min_rating", rules["min_rating"]),
                                                )))
-                    events = transform.prepare(config_path) / "events.parquet"
-                    folder = split.prepare(config_path, events=events)
-                    train = folder / "train.parquet"
-                    models = {stage: module.prepare(config_path, train=train)
+                    events = transform.transform(dataset=config_path)
+                    holdout = split.split(events)
+                    models = {stage: module.prepare(holdout).data.parent
                               for stage, module in main.MODEL_STAGES.items()}
-                    self.check_output(folder, models, lines, rules)
+                    self.check_output(holdout.train.parent, models, lines, rules)
 
     def check_output(self, folder, models, lines, rules):
         validation_start = int(rules["validation_start"].timestamp() * 1000)
