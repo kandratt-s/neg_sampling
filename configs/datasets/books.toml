@@ -15,5 +15,4 @@ sha256 = "3b008960580e390874b6723d438a3df3558bc98b9547ed37c90dc1659109cec7"
 
 [preparation]
 min_rating = 4
-validation_start = 2022-01-01T00:00:00Z
 test_start = 2023-01-01T00:00:00Z

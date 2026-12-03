@@ -69,7 +69,6 @@ class GenerateDatasetConfigsTest(unittest.TestCase):
         self.assertEqual((self.output / config["root"]).resolve(), self.data_root)
         self.assertEqual(config["preparation"], {
             "min_rating": 4,
-            "validation_start": datetime(2022, 1, 1, tzinfo=timezone.utc),
             "test_start": datetime(2023, 1, 1, tzinfo=timezone.utc),
         })
         for section, path, size, digest in (

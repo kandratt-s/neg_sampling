@@ -8,3 +8,6 @@ Amazon-Reviews-2023/splits/
 Amazon-Reviews-2023/runs/
 Amazon-Reviews-2023/trained/
 Amazon-Reviews-2023/prepared/
+Amazon-Reviews-2023/transform/
+Amazon-Reviews-2023/split/
+Amazon-Reviews-2023/model_inputs/

@@ -1,23 +1,27 @@
 """Проверка и загрузка файлов датасета: python -m pipeline.download [конфиги TOML]."""
+import json
 import re
 import shutil
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPException
+from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
-if __package__:
-    from .common import config_paths, locked, matches, read_config
-else:
-    from common import config_paths, locked, matches, read_config
+if not __package__:  # python pipeline/download.py
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from pipeline.tools.cli import read_config, run_cli
+from pipeline.tools.files import file_signature, locked, read_json, sha256, write_json
 
 
 CHUNK_SIZE = 64 * 1024**2
 RETRIES = 12
 WORKERS = 8
+JOURNAL_VERSION = 1
 
 
 class IncompleteDownload(Exception):
@@ -96,6 +100,7 @@ def download_file(url, partial, size):
     if prefix == size:
         return
     pieces = partial.with_suffix(".chunks")
+    require_plain_path(pieces)
     pieces.mkdir(exist_ok=True)
     # Первый диапазон может начинаться посередине блока, если .part уже существовал.
     starts = [prefix, *range((prefix // CHUNK_SIZE + 1) * CHUNK_SIZE, size, CHUNK_SIZE)]
@@ -105,6 +110,7 @@ def download_file(url, partial, size):
         piece = pieces / str(end)
         # Имя части хранит конец блока. -start нужен при смене начального смещения.
         piece = piece.with_suffix(f".{start}")
+        require_plain_path(piece)
         download_range(url, piece, start, end, size)
         return piece
 
@@ -130,33 +136,121 @@ def download_file(url, partial, size):
     shutil.rmtree(pieces)
 
 
+def require_plain_path(path):
+    if path.is_symlink():
+        raise ValueError(f"Символьная ссылка в raw не поддерживается: {path}")
+
+
+def raw_path(root, configured):
+    relative = Path(configured)
+    if (len(relative.parts) < 2 or relative.parts[0] != "raw" or ".." in relative.parts
+            or relative.parts[1] in {"verified.json", "verified.jsonl", "verified.lock"}):
+        raise ValueError(f"Нужен относительный путь к данным внутри raw/: {configured}")
+    path = root
+    for part in relative.parts:
+        path = path / part
+        require_plain_path(path)
+    return path
+
+
+def verify_content(path, size, digest):
+    signature = file_signature(path)
+    if (signature is not None and signature["size"] == size
+            and sha256(path) == digest and file_signature(path) == signature):
+        return signature
+    return None
+
+
+def migrate_legacy(root):
+    legacy = root / "raw/verified.jsonl"
+    require_plain_path(legacy)
+    try:
+        lines = legacy.read_text(encoding="utf-8").splitlines()
+    except (FileNotFoundError, UnicodeDecodeError):
+        return {}
+    files = {}
+    for line in lines:
+        try:
+            old = json.loads(line)
+            relative, digest = old["path"], old["sha256"]
+            path = raw_path(root, relative)
+            signature = file_signature(path)
+            if (path.relative_to(root).as_posix() != relative or signature is None
+                    or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                    or any(old.get(key) != value for key, value in signature.items())):
+                continue
+        except (ValueError, KeyError, TypeError):
+            continue
+        files[relative] = {
+            "size": signature["size"], "sha256": digest, "local": signature,
+        }
+    return files
+
+
+def journal_files(index):
+    require_plain_path(index)
+    data = read_json(index)
+    files = data.get("files")
+    return files if data.get("version") == JOURNAL_VERSION and isinstance(files, dict) else {}
+
+
+def write_journal(index, files):
+    write_json(index, {"version": JOURNAL_VERSION, "files": files})
+
+
 def ensure_file(root, source):
-    path = (root / source["path"]).resolve()
+    path = raw_path(root, source["path"])
     size, digest = source["size"], source["sha256"]
-    if not path.is_relative_to(root) or size <= 0 or not re.fullmatch("[0-9a-f]{64}", digest):
-        raise ValueError("Проверьте относительный путь к файлу, размер и SHA-256 в конфиге")
+    if (type(size) is not int or size <= 0 or not isinstance(digest, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", digest)):
+        raise ValueError("Проверьте размер и SHA-256 в конфиге")
     path.parent.mkdir(parents=True, exist_ok=True)
-    with locked(path.with_suffix(".download.lock")):
-        if matches(path, size, digest):
-            print(f"{path.name}: локальный файл проверен", file=sys.stderr, flush=True)
+    file_lock = path.with_suffix(".download.lock")
+    journal = root / "raw/verified.json"
+    journal_lock = journal.with_suffix(".lock")
+    for auxiliary in (file_lock, journal_lock, journal):
+        require_plain_path(auxiliary)
+
+    with locked(file_lock):
+        with locked(journal_lock):
+            if not journal.exists():
+                write_journal(journal, migrate_legacy(root))
+            relative = path.relative_to(root).as_posix()
+            known = journal_files(journal).get(relative)
+        local = file_signature(path)
+        if (local is not None and local["size"] == size
+                and known == {"size": size, "sha256": digest, "local": local}):
+            print(f"{path.name}: пропуск — локальный файл проверен", flush=True)
             return path
 
         partial = path.with_suffix(f".{digest[:16]}.part")
+        require_plain_path(partial)
         if partial.exists() and partial.stat().st_size > size:
             partial.unlink()
         offset = partial.stat().st_size if partial.exists() else 0
         show_progress(path, offset, size)
         download_file(source["url"], partial, size)
-        valid = matches(partial, size, digest)
-        if not valid and offset:
+        signature = verify_content(partial, size, digest)
+        if signature is None and offset:
             print(f"{path.name}: неверный SHA-256, повтор с начала", file=sys.stderr, flush=True)
-            partial.unlink()
+            partial.unlink(missing_ok=True)
             download_file(source["url"], partial, size)
-            valid = matches(partial, size, digest)
-        if not valid:
-            partial.unlink()
+            signature = verify_content(partial, size, digest)
+        if signature is None:
+            partial.unlink(missing_ok=True)
             raise ValueError(f"Размер или SHA-256 скачанного файла отличается от конфига: {path}")
         partial.replace(path)
+        # Переименование меняет ctime. Остальные признаки файла должны совпасть.
+        published = file_signature(path)
+        if published is None or any(
+            published[key] != signature[key] for key in ("size", "mtime_ns", "device", "inode")
+        ):
+            raise RuntimeError(f"Файл изменился после проверки: {path}")
+        with locked(journal_lock):
+            files = journal_files(journal)
+            files[relative] = {"size": size, "sha256": digest, "local": published}
+            write_journal(journal, files)
+        print(f"{path.name}: готово — {path}", flush=True)
     return path
 
 
@@ -168,7 +262,10 @@ def download_dataset(root, config):
     return reviews
 
 
+def prepare(config_path):
+    root, config = read_config(config_path)
+    return download_dataset(root, config)
+
+
 if __name__ == "__main__":
-    for config_path in config_paths("Проверить и при необходимости скачать файлы датасета"):
-        root, config = read_config(config_path)
-        print(download_dataset(root, config))
+    raise SystemExit(run_cli(__doc__, prepare))
