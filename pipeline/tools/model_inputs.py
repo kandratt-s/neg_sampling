@@ -1,7 +1,6 @@
 """Подготовка словарей, положительных пар и CSR из train."""
 
 from .artifacts import input_version, latest, materialize
-from .cli import read_config
 
 
 MODEL_INPUT_VERSION = 1
@@ -43,16 +42,10 @@ def write_csr(pairs, axes, output, *, row, col, dtype):
     save_npz(output, matrix, compressed=False)
 
 
-def prepare_model(config_path, *, model, output, writer, version, train=None):
+def build_model(dataset, train, threshold, *, model, output, writer, version, publish=False):
     import polars as pl
 
-    root, config = read_config(config_path)
-    dataset = config_path.stem
-    train = train if train is not None else latest(root / "split", dataset) / "train.parquet"
     source, signature, version_of_train = input_version(train, "split")
-    threshold = config["preparation"]["min_rating"]
-    if type(threshold) not in (int, float) or not 1 <= threshold <= 5:
-        raise ValueError("min_rating должен быть от 1 до 5")
 
     def build(work):
         events = pl.scan_parquet(source)
@@ -63,5 +56,18 @@ def prepare_model(config_path, *, model, output, writer, version, train=None):
     recipe = {"version": version, "pair_rules": MODEL_INPUT_VERSION,
               "train": version_of_train, "min_rating": float(threshold),
               "polars": pl.__version__}
-    return materialize(root / "model_inputs" / model, dataset, recipe,
-                       ("users.parquet", "items.parquet", output), build, source, signature)
+    return materialize(dataset.root / "model_inputs" / model, dataset.name, recipe,
+                       ("users.parquet", "items.parquet", output), build, source, signature,
+                       publish=publish)
+
+
+def prepare_model(config_path, *, model, train=None, min_rating=None, model_config=None):
+    from pipeline import api
+    from .configs import load_dataset
+
+    dataset = load_dataset(config_path)
+    if train is None:
+        train = latest(dataset.root / "split", dataset.name) / "train.parquet"
+    stage = getattr(api, model)
+    return stage(train, dataset=dataset, min_rating=min_rating,
+                 model_config=model_config, publish=True).data.parent

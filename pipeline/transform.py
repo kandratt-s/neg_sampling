@@ -8,9 +8,8 @@ if not __package__:  # python pipeline/transform.py
 
 import polars as pl
 
-from pipeline.download import raw_path
 from pipeline.tools.artifacts import input_version, materialize
-from pipeline.tools.cli import read_config, run_cli
+from pipeline.tools.cli import run_cli
 
 
 EVENTS_VERSION = 1
@@ -39,14 +38,25 @@ def write_events(raw, work):
     )
 
 
-def prepare(config_path, *, raw=None):
-    root, config = read_config(config_path)
-    raw = raw if raw is not None else raw_path(root, config["reviews"]["path"])
+def build_events(dataset, raw, *, publish=False, expected_signature=None):
     source, signature, version_of_raw = input_version(raw, "download")
+    if expected_signature is not None and signature != expected_signature:
+        raise RuntimeError(f"Исходник изменился после download: {source}")
     recipe = {"version": EVENTS_VERSION, "reviews": version_of_raw, "polars": pl.__version__}
-    return materialize(root / "transform", config_path.stem, recipe, ("events.parquet",),
-                       lambda work: write_events(source, work), source, signature)
+    return materialize(dataset.root / "transform", dataset.name, recipe, ("events.parquet",),
+                       lambda work: write_events(source, work), source, signature, publish=publish)
+
+
+def prepare(config_path, *, raw=None):
+    from pipeline.api import transform
+    from pipeline.download import raw_path
+    from pipeline.tools.configs import load_dataset
+
+    dataset = load_dataset(config_path)
+    if raw is None:
+        raw = raw_path(dataset.root, dataset.options["reviews"]["path"])
+    return transform(raw, dataset=dataset, publish=True).events.parent
 
 
 if __name__ == "__main__":
-    raise SystemExit(run_cli(__doc__, prepare))
+    raise SystemExit(run_cli(__doc__, prepare, input_arg="raw"))

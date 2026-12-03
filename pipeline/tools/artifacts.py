@@ -56,8 +56,8 @@ def load_cached(folder, recipe, outputs):
     return True
 
 
-def materialize(parent, dataset, recipe, outputs, build, source, signature):
-    """Опубликовать полный комплект и хранить его версию для следующего этапа."""
+def materialize(parent, dataset, recipe, outputs, build, source, signature, *, publish=True):
+    """Сохранить версию комплекта и при необходимости переключить ссылку CLI."""
     name = f"{parent.name}/{dataset}"
     key = hashlib.sha256(json.dumps(recipe, sort_keys=True).encode()).hexdigest()
     versions = parent / "versions" / dataset / key
@@ -84,7 +84,10 @@ def materialize(parent, dataset, recipe, outputs, build, source, signature):
                 work.rename(folder)
                 update_link(pointer, folder)
             action = "готово"
-        alias = latest(parent, dataset)
-        update_link(alias, folder)
+        if publish:
+            alias = latest(parent, dataset)
+            update_link(alias, folder)
+        else:
+            alias = folder
         print(f"{name}: {action} — {alias}", flush=True)
     return folder

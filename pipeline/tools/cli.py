@@ -1,78 +1,80 @@
-"""Чтение TOML и общие правила запуска этапов."""
+"""Общие правила CLI для оркестратора и отдельных этапов."""
 
 import argparse
 import sys
-import tomllib
 from pathlib import Path
 
-
-CONFIGS = Path(__file__).resolve().parents[2] / "configs"
-MODELS = ("als", "item_knn", "popularity")
-
-
-def read_toml(path):
-    with path.open("rb") as stream:
-        return tomllib.load(stream)
+from .configs import CONFIGS, config_locks, load_dataset, parse_dataset, parse_model, read_toml
 
 
 def read_config(path):
-    config = read_toml(path)
-    return (path.parent / config["root"]).resolve(), config
+    dataset = load_dataset(path)
+    return dataset.root, dataset.options
 
 
-def model_name(path, config):
-    name = config.get("model")
-    if name not in MODELS:
-        raise ValueError(f"{path}: model должен быть одним из {', '.join(MODELS)}")
-    return name
-
-
-def select_configs(paths, *, default_models=True):
+def select_configs(paths, *, default_models=True, model=None):
+    explicit = tuple(dict.fromkeys(path.resolve() for path in paths))
+    dataset_defaults = sorted(path.resolve() for path in (CONFIGS / "datasets").glob("*.toml"))
+    model_defaults = sorted(path.resolve() for path in (CONFIGS / "models").glob("*.toml"))
     datasets, models = [], []
-    for path in dict.fromkeys(path.resolve() for path in paths):
-        config = read_toml(path)
-        if "model" in config:
-            models.append(model_name(path, config))
-        elif "reviews" in config:
-            datasets.append(path)
-        else:
-            raise ValueError(f"{path}: ожидается конфиг датасета или модели")
-
-    if not datasets:
-        datasets = sorted((CONFIGS / "datasets").glob("*.toml"))
-    if not models and default_models:
-        models = [model_name(path, read_toml(path))
-                  for path in sorted((CONFIGS / "models").glob("*.toml"))]
+    with config_locks([*explicit, *dataset_defaults, *model_defaults]):
+        for path in explicit:
+            config = read_toml(path)
+            if "model" in config:
+                models.append(parse_model(path, config))
+            else:
+                datasets.append(parse_dataset(path, config))
+        if not datasets:
+            datasets = [parse_dataset(path, read_toml(path)) for path in dataset_defaults]
+        if not models and (default_models or model is not None):
+            defaults = model_defaults if default_models else [CONFIGS / "models" / f"{model}.toml"]
+            models = [parse_model(path, read_toml(path)) for path in defaults]
     if not datasets or (default_models and not models):
         raise ValueError("Не найдены конфиги датасетов или моделей")
-    return datasets, tuple(dict.fromkeys(models))
+    return datasets, models
 
 
-def run_cli(description, run_dataset, *, model=None, orchestrator=False, cutoff=False):
+def run_cli(description, run_dataset, *, model=None, orchestrator=False, cutoff=False, input_arg=None):
     parser = argparse.ArgumentParser(description=description)
     parser.add_argument("configs", type=Path, nargs="*",
                         help="TOML датасетов и моделей. Для пропущенного вида действуют значения по умолчанию.")
     if cutoff:
         parser.add_argument("--timestamp", type=int, help="Граница train/test в Unix-миллисекундах")
+    if orchestrator or model is not None:
+        parser.add_argument("--min-rating", type=float, help="Порог положительной оценки в train")
+    if input_arg is not None:
+        parser.add_argument(f"--{input_arg}", type=Path, help="Локальный входной файл для одного датасета")
     args = parser.parse_intermixed_args()
     try:
-        datasets, models = select_configs(args.configs, default_models=orchestrator)
+        datasets, models = select_configs(args.configs, default_models=orchestrator, model=model)
     except (OSError, ValueError) as error:
         parser.error(str(error))
 
-    if model is not None and models and model not in models:
-        print(f"{model}: пропуск по фильтру моделей", file=sys.stderr)
-        return 0
     options = {}
     if cutoff:
         options["timestamp"] = args.timestamp
+    if orchestrator or model is not None:
+        options["min_rating"] = args.min_rating
     if orchestrator:
         options["models"] = models
+    if input_arg is not None:
+        local_input = getattr(args, input_arg)
+        if local_input is not None and len(datasets) != 1:
+            parser.error(f"--{input_arg} требует ровно один TOML датасета")
+        options[input_arg] = local_input
+
+    variants = [{}]
+    if model is not None:
+        variants = [{"model_config": config} for config in models if config.name == model]
+        if not variants:
+            print(f"{model}: пропуск по фильтру моделей", file=sys.stderr)
+            return 0
     failed = False
-    for path in datasets:
-        try:
-            run_dataset(path, **options)
-        except Exception as error:
-            failed = True
-            print(f"{path.stem}: {error}", file=sys.stderr, flush=True)
+    for dataset in datasets:
+        for variant in variants:
+            try:
+                run_dataset(dataset, **options, **variant)
+            except Exception as error:
+                failed = True
+                print(f"{dataset.name}: {error}", file=sys.stderr, flush=True)
     return int(failed)
