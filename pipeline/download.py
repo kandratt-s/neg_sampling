@@ -14,8 +14,10 @@ from urllib.request import Request, urlopen
 if not __package__:  # python pipeline/download.py
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from pipeline.tools.cli import read_config, run_cli
+from pipeline.tools.cli import run_cli
+from pipeline.tools.configs import load_dataset
 from pipeline.tools.files import file_signature, locked, read_json, sha256, write_json
+from pipeline.tools.results import Downloaded
 
 
 CHUNK_SIZE = 64 * 1024**2
@@ -198,7 +200,7 @@ def write_journal(index, files):
     write_json(index, {"version": JOURNAL_VERSION, "files": files})
 
 
-def ensure_file(root, source):
+def _ensure_file(root, source):
     path = raw_path(root, source["path"])
     size, digest = source["size"], source["sha256"]
     if (type(size) is not int or size <= 0 or not isinstance(digest, str)
@@ -221,7 +223,7 @@ def ensure_file(root, source):
         if (local is not None and local["size"] == size
                 and known == {"size": size, "sha256": digest, "local": local}):
             print(f"{path.name}: пропуск — локальный файл проверен", flush=True)
-            return path
+            return path, local
 
         partial = path.with_suffix(f".{digest[:16]}.part")
         require_plain_path(partial)
@@ -251,21 +253,21 @@ def ensure_file(root, source):
             files[relative] = {"size": size, "sha256": digest, "local": published}
             write_journal(journal, files)
         print(f"{path.name}: готово — {path}", flush=True)
+        return path, published
+
+
+def ensure_file(root, source):
+    path, _ = _ensure_file(root, source)
     return path
 
 
-def download_dataset(root, config):
-    """Подготовить локальные файлы датасета и вернуть путь к отзывам."""
-    reviews = ensure_file(root, config["reviews"])
-    if "meta" in config:
-        ensure_file(root, config["meta"])
-    return reviews
-
-
-def prepare(config_path):
-    root, config = read_config(config_path)
-    return download_dataset(root, config)
+def download(dataset):
+    """Проверить или скачать исходники и зафиксировать проверенную версию отзывов."""
+    config = load_dataset(dataset)
+    reviews, signature = _ensure_file(config.root, config.options["reviews"])
+    meta = ensure_file(config.root, config.options["meta"]) if "meta" in config.options else None
+    return Downloaded(config, reviews, meta, signature)
 
 
 if __name__ == "__main__":
-    raise SystemExit(run_cli(__doc__, prepare))
+    raise SystemExit(run_cli(__doc__, download))

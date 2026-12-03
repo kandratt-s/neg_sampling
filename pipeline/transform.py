@@ -8,9 +8,9 @@ if not __package__:  # python pipeline/transform.py
 
 import polars as pl
 
-from pipeline.download import raw_path
 from pipeline.tools.artifacts import input_version, materialize
-from pipeline.tools.cli import read_config, run_cli
+from pipeline.tools.cli import run_cli
+from pipeline.tools.results import Downloaded, Events, dataset_for
 
 
 EVENTS_VERSION = 1
@@ -39,14 +39,23 @@ def write_events(raw, work):
     )
 
 
-def prepare(config_path, *, raw=None):
-    root, config = read_config(config_path)
-    raw = raw if raw is not None else raw_path(root, config["reviews"]["path"])
-    source, signature, version_of_raw = input_version(raw, "download")
+def transform(source=None, *, dataset=None, publish=False):
+    """Сохранить отзывы из Downloaded, локального JSONL или пути из TOML."""
+    config = dataset_for(source, dataset)
+    if source is None:
+        from pipeline.download import raw_path
+
+        source = raw_path(config.root, config.options["reviews"]["path"])
+    downloaded = source if isinstance(source, Downloaded) else None
+    raw = downloaded.reviews if downloaded is not None else Path(source)
+    raw, signature, version_of_raw = input_version(raw, "download")
+    if downloaded is not None and signature != downloaded.review_signature:
+        raise RuntimeError(f"Исходник изменился после download: {raw}")
     recipe = {"version": EVENTS_VERSION, "reviews": version_of_raw, "polars": pl.__version__}
-    return materialize(root / "transform", config_path.stem, recipe, ("events.parquet",),
-                       lambda work: write_events(source, work), source, signature)
+    folder = materialize(config.root / "transform", config.name, recipe, ("events.parquet",),
+                         lambda work: write_events(raw, work), {raw: signature}, publish=publish)
+    return Events(config, folder / "events.parquet")
 
 
 if __name__ == "__main__":
-    raise SystemExit(run_cli(__doc__, prepare))
+    raise SystemExit(run_cli(__doc__, transform, input_arg="raw"))

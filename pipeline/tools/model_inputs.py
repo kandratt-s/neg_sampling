@@ -1,10 +1,11 @@
 """Подготовка словарей, положительных пар и CSR из train."""
 
-from .artifacts import input_version, latest, materialize
-from .cli import read_config
+from .artifacts import input_version, materialize
+from .configs import rating_threshold
+from .results import ModelInput, dataset_for
 
 
-MODEL_INPUT_VERSION = 1
+MODEL_INPUT_VERSION = 2
 
 
 def write_axes(train, work):
@@ -43,25 +44,25 @@ def write_csr(pairs, axes, output, *, row, col, dtype):
     save_npz(output, matrix, compressed=False)
 
 
-def prepare_model(config_path, *, model, output, writer, version, train=None):
+def build_model(source=None, *, dataset=None, min_rating=None, publish=False, model, output, writer):
+    """Подготовить словари и модельный файл из одной версии train."""
     import polars as pl
+    from pipeline.split import train_path
 
-    root, config = read_config(config_path)
-    dataset = config_path.stem
-    train = train if train is not None else latest(root / "split", dataset) / "train.parquet"
-    source, signature, version_of_train = input_version(train, "split")
-    threshold = config["preparation"]["min_rating"]
-    if type(threshold) not in (int, float) or not 1 <= threshold <= 5:
-        raise ValueError("min_rating должен быть от 1 до 5")
+    config = dataset_for(source, dataset)
+    threshold = rating_threshold(config.options, min_rating)
+    train, signature, version_of_train = input_version(train_path(source, config), "split")
 
     def build(work):
-        events = pl.scan_parquet(source)
+        events = pl.scan_parquet(train)
         axes = write_axes(events, work)
         pairs = events.filter(pl.col("rating") >= threshold).select("user_id", "item_id").unique()
         writer(pairs, axes, work / output)
 
-    recipe = {"version": version, "pair_rules": MODEL_INPUT_VERSION,
-              "train": version_of_train, "min_rating": float(threshold),
-              "polars": pl.__version__}
-    return materialize(root / "model_inputs" / model, dataset, recipe,
-                       ("users.parquet", "items.parquet", output), build, source, signature)
+    # Метка и путь train сохраняют совместимость с уже подготовленным кэшем.
+    recipe = {"version": 1, "pair_rules": MODEL_INPUT_VERSION, "mode": "train",
+              "inputs": {"train": version_of_train}, "min_rating": float(threshold), "polars": pl.__version__}
+    folder = materialize(config.root / "model_inputs" / model / "train", config.name, recipe,
+                         ("users.parquet", "items.parquet", output), build, {train: signature},
+                         publish=publish, label=f"{model}/train")
+    return ModelInput(folder / output, threshold)

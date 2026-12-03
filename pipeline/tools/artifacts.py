@@ -56,15 +56,20 @@ def load_cached(folder, recipe, outputs):
     return True
 
 
-def materialize(parent, dataset, recipe, outputs, build, source, signature):
-    """Опубликовать полный комплект и хранить его версию для следующего этапа."""
-    name = f"{parent.name}/{dataset}"
+def _check_inputs(inputs, when):
+    for path, signature in inputs.items():
+        if file_signature(path) != signature:
+            raise RuntimeError(f"Вход изменился {when} подготовки: {path}")
+
+
+def materialize(parent, dataset, recipe, outputs, build, inputs, *, publish=True, label=None):
+    """Сохранить версию комплекта и при необходимости переключить ссылку CLI."""
+    name = f"{label or parent.name}/{dataset}"
     key = hashlib.sha256(json.dumps(recipe, sort_keys=True).encode()).hexdigest()
     versions = parent / "versions" / dataset / key
     versions.mkdir(parents=True, exist_ok=True)
     with locked(versions.parent / ".lock"):
-        if file_signature(source) != signature:
-            raise RuntimeError(f"Вход изменился до начала подготовки: {source}")
+        _check_inputs(inputs, "до начала")
         pointer = versions / "current"
         folder = pointer.resolve()
         if load_cached(folder, recipe, outputs):
@@ -77,14 +82,16 @@ def materialize(parent, dataset, recipe, outputs, build, source, signature):
                 files = {name: {"sha256": sha256(work / name), "local": file_signature(work / name)}
                          for name in outputs}
                 write_json(work / "manifest.json", {"recipe": recipe, "files": files})
-                if file_signature(source) != signature:
-                    raise RuntimeError(f"Вход изменился во время подготовки: {source}")
+                _check_inputs(inputs, "во время")
                 # Результат имеет постоянный путь: читатели предыдущей версии могут закончить работу.
                 folder = versions / Path(temp).name.replace(".tmp-", "result-", 1)
                 work.rename(folder)
                 update_link(pointer, folder)
             action = "готово"
-        alias = latest(parent, dataset)
-        update_link(alias, folder)
+        if publish:
+            alias = latest(parent, dataset)
+            update_link(alias, folder)
+        else:
+            alias = folder
         print(f"{name}: {action} — {alias}", flush=True)
     return folder

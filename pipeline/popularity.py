@@ -1,4 +1,4 @@
-"""Посчитать популярность товаров по положительным парам train."""
+"""Посчитать популярность товаров по положительным парам обучающего корпуса."""
 
 import sys
 from functools import partial
@@ -10,7 +10,7 @@ if not __package__:  # python pipeline/popularity.py
 import polars as pl
 
 from pipeline.tools.cli import run_cli
-from pipeline.tools.model_inputs import prepare_model
+from pipeline.tools.model_inputs import build_model
 
 
 def write_popularity(pairs, axes, output):
@@ -22,10 +22,9 @@ def write_popularity(pairs, axes, output):
     )
 
 
-prepare = partial(
-    prepare_model, version=1, model="popularity", output="popularity.parquet", writer=write_popularity,
-)
+OUTPUT = "popularity.parquet"
+prepare = partial(build_model, model="popularity", output=OUTPUT, writer=write_popularity)
 
 
 if __name__ == "__main__":
-    raise SystemExit(run_cli(__doc__, prepare, model="popularity"))
+    raise SystemExit(run_cli(__doc__, prepare, model="popularity", input_arg="train"))
