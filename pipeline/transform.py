@@ -44,7 +44,7 @@ def build_events(dataset, raw, *, publish=False, expected_signature=None):
         raise RuntimeError(f"Исходник изменился после download: {source}")
     recipe = {"version": EVENTS_VERSION, "reviews": version_of_raw, "polars": pl.__version__}
     return materialize(dataset.root / "transform", dataset.name, recipe, ("events.parquet",),
-                       lambda work: write_events(source, work), source, signature, publish=publish)
+                       lambda work: write_events(source, work), {source: signature}, publish=publish)
 
 
 def prepare(config_path, *, raw=None):

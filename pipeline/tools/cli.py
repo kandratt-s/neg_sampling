@@ -5,6 +5,7 @@ import sys
 from pathlib import Path
 
 from .configs import CONFIGS, config_locks, load_dataset, parse_dataset, parse_model, read_toml
+from .model_inputs import MODEL_MODES
 
 
 def read_config(path):
@@ -39,9 +40,13 @@ def run_cli(description, run_dataset, *, model=None, orchestrator=False, cutoff=
     parser.add_argument("configs", type=Path, nargs="*",
                         help="TOML датасетов и моделей. Для пропущенного вида действуют значения по умолчанию.")
     if cutoff:
-        parser.add_argument("--timestamp", type=int, help="Граница train/test в Unix-миллисекундах")
+        parser.add_argument("--validation-start", type=int, help="Начало validation в Unix-миллисекундах")
+        parser.add_argument("--test-start", type=int, help="Начало test в Unix-миллисекундах")
+        parser.add_argument("--timestamp", type=int, help="Совместимое имя для --test-start")
     if orchestrator or model is not None:
-        parser.add_argument("--min-rating", type=float, help="Порог положительной оценки в train")
+        parser.add_argument("--min-rating", type=float, help="Порог положительной оценки в обучающем корпусе")
+        parser.add_argument("--mode", choices=MODEL_MODES, default="train",
+                            help="train для подбора параметров, final для переобучения на train + validation")
     if input_arg is not None:
         parser.add_argument(f"--{input_arg}", type=Path, help="Локальный входной файл для одного датасета")
     args = parser.parse_intermixed_args()
@@ -52,9 +57,9 @@ def run_cli(description, run_dataset, *, model=None, orchestrator=False, cutoff=
 
     options = {}
     if cutoff:
-        options["timestamp"] = args.timestamp
+        options.update(validation_start=args.validation_start, test_start=args.test_start, timestamp=args.timestamp)
     if orchestrator or model is not None:
-        options["min_rating"] = args.min_rating
+        options.update(mode=args.mode, min_rating=args.min_rating)
     if orchestrator:
         options["models"] = models
     if input_arg is not None:

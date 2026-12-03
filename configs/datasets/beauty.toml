@@ -15,4 +15,6 @@ sha256 = "c8a69eba6579f1a3a2b6d6d564846f3c59839d0c859ff180a63a97a245c3bec2"
 
 [preparation]
 min_rating = 4
+# Рабочая граница для текущего пайплайна. См. размеры частей в README.
+validation_start = 2022-01-01T00:00:00Z
 test_start = 2023-01-01T00:00:00Z

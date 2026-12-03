@@ -10,8 +10,10 @@ from pipeline import item_knn as item_knn_stage
 from pipeline import popularity as popularity_stage
 from pipeline import split as split_stage
 from pipeline import transform as transform_stage
-from pipeline.tools.configs import cutoff_ms, load_dataset, load_model, rating_threshold
+from pipeline.tools.configs import load_dataset, load_model, rating_threshold, split_boundaries
 from pipeline.tools.defaults import save_defaults
+from pipeline.tools.files import read_json
+from pipeline.tools.model_inputs import check_mode, local_train_path
 from pipeline.tools.results import Downloaded, Events, ExperimentRecipe, ModelInput, Split, TrainingRun
 
 
@@ -45,45 +47,60 @@ def transform(source, *, dataset=None, publish=False):
     return Events(config, folder / "events.parquet", from_dataset=verified)
 
 
-def split(source, *, dataset=None, timestamp=None, publish=False):
-    """Разбить Events или локальный Parquet событий по границе в Unix-миллисекундах."""
+def split(source, *, dataset=None, validation_start=None, test_start=None, timestamp=None, publish=False):
+    """Разбить Events или локальный Parquet событий по двум границам в Unix-миллисекундах."""
     config = _dataset_for(source, dataset)
-    timestamp = cutoff_ms(config.options, timestamp)
+    bounds = split_boundaries(config.options, validation_start=validation_start,
+                              test_start=test_start, timestamp=timestamp)
     events = source.events if isinstance(source, Events) else Path(source)
-    folder = split_stage.build_split(config, events, timestamp, publish=publish)
+    folder = split_stage.build_split(config, events, *bounds, publish=publish)
     from_dataset = isinstance(source, Events) and source.from_dataset
-    return Split(config, folder / "train.parquet", folder / "test.parquet", timestamp, from_dataset)
+    return split_stage.split_result(config, folder, *bounds, from_dataset=from_dataset)
 
 
-def _model_input(source, dataset, min_rating, model_config, publish, *, name, stage):
+def _model_input(source, dataset, min_rating, model_config, publish, *, name, stage, mode):
+    check_mode(mode)
     config = _dataset_for(source, dataset)
     settings = load_model(name if model_config is None else model_config)
     if settings.name != name:
         raise ValueError(f"{settings.path}: ожидается TOML модели {name}")
     threshold = rating_threshold(config.options, min_rating)
-    train_path = (source.train if isinstance(source, Split) else Path(source)).resolve()
-    timestamp = source.timestamp if isinstance(source, Split) else None
-    recipe = ExperimentRecipe(config, name, settings.path, timestamp, threshold,
-                              settings.training_for(config.name))
-    folder = stage.build_input(config, train_path, threshold, publish=publish)
-    return ModelInput(source if isinstance(source, Split) else train_path,
-                      folder / stage.OUTPUT, folder / "users.parquet", folder / "items.parquet", recipe)
+
+    validation_start = test_start = None
+    if isinstance(source, Split):
+        training_inputs = {"train": source.train}
+        if mode == "final":
+            training_inputs["validation"] = source.validation
+        validation_start, test_start = source.validation_start, source.test_start
+    else:
+        if mode == "final":
+            raise ValueError("Для mode=final нужен трёхчастный Split с train и validation")
+        source = local_train_path(Path(source))
+        training_inputs = {"train": source}
+    folder = stage.build_input(config, training_inputs, threshold, mode=mode, publish=publish)
+    versions = read_json(folder / "manifest.json")["recipe"]["inputs"]
+    recipe = ExperimentRecipe(config, name, settings.path, test_start, threshold,
+                              settings.training_for(config.name), validation_start=validation_start,
+                              mode=mode, input_versions=versions)
+    return ModelInput(source, folder / stage.OUTPUT, folder / "users.parquet", folder / "items.parquet",
+                      recipe, tuple(training_inputs.values()))
 
 
-def popularity(source, *, dataset=None, min_rating=None, model_config=None, publish=False):
-    """Подсчитать популярность по Split или локальному train."""
+def popularity(source, *, dataset=None, mode="train", min_rating=None, model_config=None, publish=False):
+    """Подсчитать популярность по выбранному обучающему корпусу."""
     return _model_input(source, dataset, min_rating, model_config, publish,
-                        name="popularity", stage=popularity_stage)
+                        name="popularity", stage=popularity_stage, mode=mode)
 
 
-def item_knn(source, *, dataset=None, min_rating=None, model_config=None, publish=False):
+def item_knn(source, *, dataset=None, mode="train", min_rating=None, model_config=None, publish=False):
     """Подготовить бинарную CSR-матрицу товары × пользователи."""
-    return _model_input(source, dataset, min_rating, model_config, publish, name="item_knn", stage=item_knn_stage)
+    return _model_input(source, dataset, min_rating, model_config, publish,
+                        name="item_knn", stage=item_knn_stage, mode=mode)
 
 
-def als(source, *, dataset=None, min_rating=None, model_config=None, publish=False):
+def als(source, *, dataset=None, mode="train", min_rating=None, model_config=None, publish=False):
     """Подготовить CSR-матрицу пользователи × товары."""
-    return _model_input(source, dataset, min_rating, model_config, publish, name="als", stage=als_stage)
+    return _model_input(source, dataset, min_rating, model_config, publish, name="als", stage=als_stage, mode=mode)
 
 
 def train(prepared, trainer, /, **overrides):

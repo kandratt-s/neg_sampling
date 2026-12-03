@@ -4,64 +4,93 @@
 
 ```bash
 python3 main.py
-python3 main.py configs/datasets/books.toml configs/models/als.toml --timestamp 1672531200000
+python3 main.py configs/datasets/books.toml --mode final
+python3 main.py configs/datasets/books.toml configs/models/als.toml --validation-start 1640995200000 --test-start 1672531200000
 .venv/bin/python -B -m unittest discover -s tests -q
 ```
 
-Первая команда готовит все модели для Books, Beauty и Toys. Вторая готовит только ALS для Books. Можно передать несколько TOML каждого вида. Если конфиги одного вида не указаны, оркестратор берёт все конфиги этого вида. `--timestamp` задаёт начало test в Unix-миллисекундах. По умолчанию используется `preparation.test_start` из TOML датасета.
+Первая команда готовит входы всех моделей для подбора параметров на Books, Beauty и Toys. Вторая готовит входы всех моделей для финального переобучения на Books. Третья выбирает только ALS для Books и явно задаёт обе границы в Unix-миллисекундах. Можно передать несколько TOML каждого вида. Для вида, пропущенного в команде, оркестратор берёт все конфиги этого вида. Из другого рабочего каталога укажите путь к `main.py` и абсолютные пути к явно выбранным TOML.
 
-Каждый этап можно вызвать напрямую, например `python3 pipeline/download.py configs/datasets/books.toml`, или как модуль, например `python3 -m pipeline.split configs/datasets/books.toml`. Следующие этапы берут уже опубликованные входы выбранного датасета. При самостоятельном запуске модели используется последний успешно опубликованный split. Чтобы сменить границу для такого запуска, сначала передайте `--timestamp` этапу split.
+Явные `--validation-start` и `--test-start` (в Python `validation_start` и `test_start`) имеют приоритет над `preparation.validation_start` и `preparation.test_start`. `--timestamp` и `timestamp` также задают начало test. Если передать оба имени начала test, их значения должны совпадать. Требуется `validation_start < test_start`. Даты в TOML содержат часовой пояс. Для границ за пределами календарного диапазона TOML хранит целое число в Unix-миллисекундах.
+
+## Временное разбиение
+
+| Часть | События |
+| --- | --- |
+| `train.parquet` | `timestamp < validation_start` |
+| `validation.parquet` | `validation_start <= timestamp < test_start` |
+| `test.parquet` | `timestamp >= test_start` |
+
+Каждый файл сохраняет поля `user_id, item_id, rating, timestamp`, где `item_id` соответствует `parent_asin`. Split фильтрует только по времени, поэтому низкие оценки, повторные строки и ID, впервые появившиеся в поздних частях, сохраняются.
+
+Рабочая дата начала validation для всех трёх категорий — **2022-01-01 00:00 UTC**. Начало test остаётся **2023-01-01 00:00 UTC**. Годовое окно даёт от 1,67 до 3,68 млн событий validation и сохраняет в train от 83,4% до 94,2% событий до test. Покрытие показывает, какая доля уникальных ID из validation уже встречалась в train. В подсчёте покрытия участвовали все оценки до начала test.
+
+| Датасет | Train | Validation | Test | Validation от событий до test | Пользователи validation, встречавшиеся в train | Товары validation, встречавшиеся в train |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Books | 27 156 698 | 1 667 582 | 651 169 | 5,8% | 48,1% | 55,1% |
+| Beauty | 18 550 013 | 3 684 481 | 1 676 896 | 16,6% | 39,6% | 60,7% |
+| Toys | 13 315 224 | 2 046 193 | 898 989 | 13,3% | 35,4% | 58,5% |
+
+Размеры рассчитаны по локальным `events.parquet`. Для выбора рабочего окна использованы объём и покрытие до test. Окончательная дата для курсовой открыта.
+
+## Модельные входы
+
+По умолчанию `--mode train` строит входы только по train. `--mode final` строит их по train и validation вместе. В каждом режиме модель получает собственные `users.parquet` и `items.parquet` с индексами от нуля в лексикографическом порядке по всем ID из выбранного корпуса. Пара вносит один вклад, если хотя бы одна её оценка в этом корпусе достигает `min_rating`. Явный `--min-rating` или `min_rating` заменяет `preparation.min_rating`. ALS использует бинарный вес 1 типа `float32`. При отсутствии положительных пар матрицы сохраняют оси выбранного корпуса, а популярность равна нулю. При пустом корпусе матрицы имеют размер 0 × 0, таблица популярности и словари пусты. Ни один режим подготовки не читает test.
 
 | Этап | Результат относительно `Amazon-Reviews-2023/` |
 | --- | --- |
 | Download | `raw/review_categories/`, `raw/meta_categories/`, `raw/verified.json` |
 | Transform | `transform/by-dataset/<датасет>/events.parquet` |
-| Split | `split/by-dataset/<датасет>/{train,test}.parquet` |
-| Popularity | `model_inputs/popularity/by-dataset/<датасет>/popularity.parquet` |
-| Item-KNN | `model_inputs/item_knn/by-dataset/<датасет>/item_users.npz` |
-| ALS | `model_inputs/als/by-dataset/<датасет>/user_items.npz` |
+| Split | `split/by-dataset/<датасет>/{train,validation,test}.parquet` |
+| Popularity | `model_inputs/popularity/<режим>/by-dataset/<датасет>/popularity.parquet` |
+| Item-KNN | `model_inputs/item_knn/<режим>/by-dataset/<датасет>/item_users.npz` (товары × пользователи) |
+| ALS | `model_inputs/als/<режим>/by-dataset/<датасет>/user_items.npz` (пользователи × товары) |
 
-В train входят все события до границы, в test — все события от границы включительно. Оба файла сохраняют оценки, время, исходный ID пользователя, `parent_asin` как `item_id` и повторы. Каждая модель получает собственные `users.parquet` и `items.parquet` с индексами от нуля в лексикографическом порядке по всем ID из train. Пара вносит один вклад, если хотя бы одна её оценка в train достигает `min_rating`. ALS использует вес 1 типа `float32`. При отсутствии положительных пар у матриц остаются полные оси из train, а популярность равна нулю. При пустом train матрицы имеют размер 0 × 0, таблица популярности и словари пусты.
+Ссылки `by-dataset` указывают на завершённые комплекты. Новый split публикуется по прежнему пути и содержит обе границы в манифесте. Модельный манифест фиксирует режим и версии фактических входов. У каждого режима свой каталог и своя ссылка. После обновления кода запустите split заново, чтобы заменить опубликованное двухчастное разбиение. Модельные входы старого формата остаются в прежних каталогах без сегмента режима. Запись «пропуск» означает, что этап сверил манифест и признаки файлов и использовал кэш.
 
-Ссылки `by-dataset` указывают на завершённые комплекты. При повторном запуске запись «пропуск» означает, что этап сверил манифест и признаки файлов. При первом запуске загрузчик переносит подтверждённые записи из старого `raw/verified.jsonl`, если новый журнал ещё отсутствует. Тесты запускают CLI в отдельной копии на малых источниках и сверяют результаты с независимым подсчётом по первым 20 000 отзывов каждой доступной локальной категории.
+### Отдельные этапы
 
-## Подготовка в ноутбуке
+Каждый этап можно вызвать напрямую или как модуль. Если вход не передан явно, этап split берёт опубликованный transform, а этап модели берёт последний опубликованный трёхчастный split.
 
-Запустите Jupyter с окружением проекта. Из корня проекта имя `"books"` найдёт `configs/datasets/books.toml`. API также принимает путь к TOML. Все этапы возвращают пути к файлам конкретной версии и не загружают таблицы или матрицы при передаче результата.
+```bash
+python3 pipeline/download.py configs/datasets/books.toml
+python3 pipeline/transform.py configs/datasets/books.toml
+python3 -m pipeline.split configs/datasets/books.toml
+python3 pipeline/als.py configs/datasets/books.toml --mode train
+python3 pipeline/als.py configs/datasets/books.toml --mode final
+python3 pipeline/als.py configs/datasets/books.toml --train /path/to/train.parquet
+```
+
+Те же варианты запуска доступны для `pipeline/item_knn.py` и `pipeline/popularity.py`. Для смены границ сначала запустите split с `--validation-start` и `--test-start`. Transform и split также принимают явные пути через `--raw` и `--events`. При явном `--train` нужен только переданный Parquet. Для внешнего файла за соответствие строк нужному обучающему периоду отвечает вызывающий код. Запуск отдельного этапа модели с `--mode final` берёт train и validation из опубликованного split.
+
+## Подготовка в Python и ноутбуке
+
+`results.ipynb` показывает три части опубликованного split, модельные файлы и соответствие их версий выбранному корпусу. Установите в ноутбуке `MODE = "train"` или `MODE = "final"`.
 
 ```python
 import polars as pl
 
-from pipeline.api import als, download, save_defaults, split, transform
+from pipeline.api import als, download, item_knn, popularity, save_defaults, split, transform
 
 events = transform(download("books"))
-early = split(events, timestamp=1672531200000)
-later = split(events, timestamp=1685577600000)
-a = als(early, min_rating=4)
-b = als(later, min_rating=5)
+holdout = split(events, validation_start=1640995200000, test_start=1672531200000)
+tuning = [prepare(holdout) for prepare in (popularity, item_knn, als)]
+final = [prepare(holdout, mode="final") for prepare in (popularity, item_knn, als)]
 
-print(pl.scan_parquet(early.train).head(5).collect())
-print(pl.scan_parquet(later.test).head(5).collect())
-print(a.matrix, a.users, a.items, b.matrix)
-# Если матрица помещается в память:
-# from scipy.sparse import load_npz
-# print(load_npz(a.matrix).shape)
-
-print(save_defaults(a))  # явный выбор A после B
+print(pl.scan_parquet(holdout.validation).head(5).collect())
+print(tuning[-1].matrix, tuning[-1].users, tuning[-1].items)
+print(final[-1].training_files, final[-1].recipe.input_versions)
+print(save_defaults(tuning[-1]))
 ```
 
-Запустите CLI в новом процессе, чтобы прочитать сохранённые значения и опубликовать результат для `results.ipynb`.
+Вместо имени датасета API принимает путь к TOML. Все этапы возвращают пути к файлам конкретной версии, поэтому ранее созданный `Split` остаётся доступным после нового разбиения. Путь к основному выходу модели доступен через `.data`, к CSR также через `.matrix`. Самостоятельный вызов `als("/path/to/train.parquet", dataset="books")` читает переданный train, в том числе при недоступных raw, validation и test.
 
-```bash
-python3 main.py configs/datasets/books.toml configs/models/als.toml
-```
+`save_defaults` сохраняет обе границы и порог в TOML датасета. Затем CLI в новом процессе использует эти значения. Для воспроизведения финального входа по сохранённым границам укажите `--mode final` явно. Для сохранения рецепта из внешнего train передайте явный `ExperimentRecipe`. Например, `save_defaults(dataclasses.replace(local.recipe, validation_start=known_validation, timestamp=known_test))` уместен, если указанные в TOML исходники и обе границы воспроизводят внешний train.
 
-Явные `timestamp` и `min_rating` (в CLI `--timestamp` и `--min-rating`) имеют приоритет над `preparation.test_start` и `preparation.min_rating`. Дата в TOML должна содержать часовой пояс. Для границ за пределами календарного диапазона TOML сохраняет целое число в Unix-миллисекундах. Эти настройки датасета общие для его моделей. Из другого рабочего каталога укажите путь к `main.py` и абсолютные пути к явно выбранным TOML. Без явных путей CLI ищет конфиги рядом с самим проектом.
+### Следующий этап эксперимента
 
-Из одного `Split` можно вызвать `popularity(early)`, `item_knn(early)` и `als(early)`. Доступ к данным дают `.data`, `.users`, `.items`, а для CSR также `.matrix`. Самостоятельный вызов `als("/path/to/train.parquet", dataset="books")` читает переданный train, в том числе при недоступных raw и test. У отдельных CLI есть `--raw`, `--events` и `--train` соответственно. Для сохранения рецепта из внешнего train передайте явный `ExperimentRecipe`. Например, `save_defaults(dataclasses.replace(local.recipe, timestamp=known_boundary))` уместен, если указанные в TOML исходники и заданная граница действительно воспроизводят внешний train.
+Сначала обучите ALS, Item-KNN и Popularity на train и выберите параметры на validation. Затем зафиксируйте их и переобучите все три модели на train + validation. Итоговую оценку проведите на общем test с одинаковыми пользователями, кандидатами и фильтрами. Реализация тренеров, метрик и негативного сэмплинга запланирована отдельно. Ноль в матрице означает отсутствие положительного сигнала и сам по себе ничего не говорит о предпочтении пользователя.
 
-### Настройки будущего обучения
+Параметры будущего тренера читаются из `[training]` модельного TOML. Параметр из `[datasets.<датасет>.training]` заменяет одноимённый общий параметр целиком. Файл передают через `model_config=...` в Python или указывают среди конфигов CLI.
 
-`als` подготавливает вход. Параметры для тренера читаются из `[training]` конкретного модельного TOML. Параметр из `[datasets.<датасет>.training]` заменяет одноимённый общий параметр целиком. Файл передают через `model_config=...` в Python или указывают среди конфигов CLI. Имя файла произвольное, тип модели задаёт поле `model`.
-
-Когда будет функция обучения, `train(prepared, trainer, **overrides)` передаст ей подготовленные файлы и разрешённые параметры. Явные аргументы имеют приоритет. `save_defaults(trained)` сохранит параметры выбранного запуска в секции её датасета. Например, если ALS для Books получил `factors=64`, значение попадёт в `[datasets.books.training]` своего модельного TOML. Результат тренера доступен в `.result`. Веса и метрики сохраняет сам тренер. Настройки обучения не меняют ключи кэша подготовки.
+`train(prepared, trainer, **overrides)` передаёт внешнему тренеру подготовленные файлы и разрешённые параметры. Явные аргументы имеют приоритет. `save_defaults(trained)` сохраняет настройки выбранного запуска в секции его датасета. Результат тренера доступен в `.result`. Веса и метрики сохраняет тренер. Настройки обучения не меняют ключи кэша подготовки.

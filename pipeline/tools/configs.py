@@ -101,16 +101,32 @@ def table(config, name, path=None):
     return value
 
 
-def cutoff_ms(config, timestamp=None):
-    if timestamp is None:
-        timestamp = table(config, "preparation").get("test_start")
-        if isinstance(timestamp, datetime) and timestamp.utcoffset() is not None:
-            timestamp = (timestamp - EPOCH) // timedelta(milliseconds=1)
-        if timestamp is None or isinstance(timestamp, datetime):
-            raise ValueError("Укажите timestamp или preparation.test_start с часовым поясом")
-    if type(timestamp) is not int or not -(2**63) <= timestamp < 2**63:
-        raise ValueError("Граница должна быть целым временем Unix в миллисекундах (Int64)")
-    return timestamp
+def cutoff_ms(config, name, override=None):
+    value = override
+    if value is None:
+        value = table(config, "preparation").get(name)
+        if value is None:
+            raise ValueError(f"Укажите {name} или preparation.{name} в TOML датасета")
+        if isinstance(value, datetime):
+            if value.utcoffset() is None:
+                raise ValueError(f"preparation.{name}: дата должна содержать часовой пояс")
+            value = (value - EPOCH) // timedelta(milliseconds=1)
+    if type(value) is not int or not -(2**63) <= value < 2**63:
+        raise ValueError(f"{name}: ожидается целое время Unix в миллисекундах (Int64)")
+    return value
+
+
+def split_boundaries(config, *, validation_start=None, test_start=None, timestamp=None):
+    if timestamp is not None:
+        timestamp = cutoff_ms({}, "timestamp", timestamp)
+        if test_start is not None and cutoff_ms({}, "test_start", test_start) != timestamp:
+            raise ValueError("test_start и timestamp задают разные границы test")
+        test_start = timestamp
+    validation_start = cutoff_ms(config, "validation_start", validation_start)
+    test_start = cutoff_ms(config, "test_start", test_start)
+    if validation_start >= test_start:
+        raise ValueError("Требуется validation_start < test_start")
+    return validation_start, test_start
 
 
 def cutoff_toml(timestamp):

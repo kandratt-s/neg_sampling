@@ -8,7 +8,7 @@ from contextlib import ExitStack
 from pathlib import Path
 from stat import S_IMODE
 
-from .configs import config_locks, cutoff_ms, cutoff_toml, parse_dataset, parse_model, rating_threshold
+from .configs import config_locks, cutoff_ms, cutoff_toml, parse_dataset, parse_model, rating_threshold, split_boundaries
 from .results import ExperimentRecipe, ModelInput, Split, TrainingRun
 
 
@@ -21,7 +21,7 @@ def _selected_recipe(selection):
     if not isinstance(prepared.source, Split) or not prepared.source.from_dataset:
         raise ValueError(
             "Происхождение данных неизвестно. Для воспроизведения укажите в явном рецепте "
-            "TOML датасета с исходниками и границу timestamp, дающие тот же train."
+            "TOML датасета с исходниками и обе границы, дающие тот же обучающий корпус."
         )
     return selection.recipe
 
@@ -113,9 +113,7 @@ def save_defaults(selection):
     import tomlkit
 
     recipe = _selected_recipe(selection)
-    if recipe.timestamp is None:
-        raise ValueError("Для воспроизводимого рецепта укажите границу timestamp в Unix-миллисекундах")
-    timestamp = cutoff_ms({}, recipe.timestamp)
+    boundaries = split_boundaries({}, validation_start=recipe.validation_start, test_start=recipe.test_start)
     threshold = rating_threshold({}, recipe.min_rating)
     dataset_path, model_path = recipe.dataset.path, recipe.model_config
     if dataset_path == model_path:
@@ -133,12 +131,13 @@ def save_defaults(selection):
             raise ValueError(f"{model_path}: модель конфига изменилась после подготовки рецепта")
 
         preparation = {"min_rating": threshold}
-        try:
-            same_cutoff = cutoff_ms(dataset.options) == timestamp
-        except ValueError:
-            same_cutoff = False
-        if not same_cutoff:
-            preparation["test_start"] = cutoff_toml(timestamp)
+        for name, value in zip(("validation_start", "test_start"), boundaries):
+            try:
+                unchanged = cutoff_ms(dataset.options, name) == value
+            except ValueError:
+                unchanged = False
+            if not unchanged:
+                preparation[name] = cutoff_toml(value)
         changes = {
             dataset_path: _patch(documents[dataset_path], parsed[dataset_path],
                                  ("preparation",), preparation, tomlkit),
@@ -150,7 +149,7 @@ def save_defaults(selection):
         resulting = {path: tomllib.loads(drafts[path][1].decode()) if path in drafts else values
                      for path, values in parsed.items()}
         saved_dataset = resulting[dataset_path]
-        if cutoff_ms(saved_dataset) != timestamp or rating_threshold(saved_dataset) != threshold:
+        if split_boundaries(saved_dataset) != boundaries or rating_threshold(saved_dataset) != threshold:
             raise ValueError(f"{dataset_path}: сохранённые значения не воспроизводят параметры подготовки")
         saved_model = parse_model(model_path, resulting[model_path]).training_for(dataset.name)
         if not _same_value(saved_model, recipe.training):

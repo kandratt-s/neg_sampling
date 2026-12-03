@@ -18,7 +18,7 @@ from scipy.sparse import load_npz
 from pipeline import api, main
 from pipeline.tools import artifacts, defaults
 from pipeline.tools.configs import load_model, read_toml
-from test_pipeline import CUTOFF, INVALID, PROJECT, TEST, TRAIN, payload, source_config, write_config
+from test_pipeline import CUTOFF, INVALID, PROJECT, TEST, TRAIN, VALIDATION, payload, source_config, write_config
 
 
 class ResearchApiTest(unittest.TestCase):
@@ -51,7 +51,8 @@ class ResearchApiTest(unittest.TestCase):
         raw.write_bytes(payload(TRAIN + TEST + INVALID))
         for path in (self.books, self.toys):
             write_config(path, self.root, source_config(raw, f"raw/{path.stem}.jsonl"),
-                         rules=("min_rating = 2 # Порог", "test_start = 2022-12-31T23:59:59Z # Граница",
+                         rules=("min_rating = 2 # Порог", "validation_start = 2022-12-31T23:59:58Z # Начало validation",
+                                "test_start = 2022-12-31T23:59:59Z # Граница",
                                 "[notes]", 'path = "../notes" # Пользовательский путь'))
         self.outside = self.base / "elsewhere"
         self.outside.mkdir()
@@ -71,20 +72,20 @@ class ResearchApiTest(unittest.TestCase):
         self.cli()
         alias_events = artifacts.latest(self.root / "transform", "books")
         alias_split = artifacts.latest(self.root / "split", "books")
-        alias_als = artifacts.latest(self.root / "model_inputs/als", "books")
+        alias_als = artifacts.latest(self.root / "model_inputs/als/train", "books")
         links = (alias_events, alias_split, alias_als)
         before_links = [path.readlink() for path in links]
         before_toml = {path: path.read_bytes() for path in (self.books, self.toys, self.model)}
 
         events = api.transform(api.download(self.books))
-        early = api.split(events, timestamp=CUTOFF)
-        later = api.split(events, timestamp=CUTOFF + 1)
+        early = api.split(events, validation_start=VALIDATION, timestamp=CUTOFF)
+        later = api.split(events, validation_start=CUTOFF + 1, test_start=CUTOFF + 2)
         a = api.als(early, min_rating=4, model_config=self.model)
         b = api.als(later, min_rating=5, model_config=self.model)
         counts = api.popularity(early, min_rating=4)
         knn = api.item_knn(early, min_rating=4)
         with patch.object(pl, "scan_parquet", side_effect=AssertionError("кэш не должен читать Parquet")):
-            again = api.als(api.split(api.transform(api.download(self.books)), timestamp=CUTOFF),
+            again = api.als(api.split(api.transform(api.download(self.books)), validation_start=VALIDATION, timestamp=CUTOFF),
                             min_rating=4, model_config=self.model)
         self.assertEqual(again, a)
         self.assertEqual(before_links, [path.readlink() for path in links])
@@ -92,7 +93,8 @@ class ResearchApiTest(unittest.TestCase):
         self.assertNotEqual(early.train, later.train)
         self.assertNotEqual(a.matrix, b.matrix)
         for actual, expected in ((events.events, TRAIN + TEST), (early.train, TRAIN), (early.test, TEST),
-                                 (later.train, TRAIN + TEST[:1]), (later.test, TEST[1:])):
+                                 (early.validation, []), (later.train, TRAIN + TEST[:1]),
+                                 (later.validation, TEST[1:]), (later.test, [])):
             self.assertEqual(Counter(pl.read_parquet(actual).rows()), Counter(expected))
         self.assertEqual(pl.read_parquet(counts.data).rows(), [("x", 2), ("y", 0), ("z", 0)])
         self.assertEqual(pl.read_parquet(a.users).rows(), [("a", 0), ("b", 1)])
@@ -110,6 +112,9 @@ class ResearchApiTest(unittest.TestCase):
         self.assertEqual(chosen.result, 64)
         updates = api.save_defaults(chosen)
         self.assertEqual(updates[self.books]["preparation.min_rating"], (2, 4))
+        for name, value in (("validation_start", VALIDATION), ("test_start", CUTOFF)):
+            self.assertIn(f"preparation.{name}", updates[self.books])
+            self.assertEqual(int(updates[self.books][f"preparation.{name}"][1].timestamp() * 1000), value)
         self.assertEqual(updates[self.model]["datasets.books.training.factors"], (24, 64))
         self.assertEqual(api.save_defaults(chosen), {})
         self.assertIn("min_rating = 4 # Порог".encode(), self.books.read_bytes())
@@ -126,12 +131,17 @@ class ResearchApiTest(unittest.TestCase):
         self.assertEqual(alias_events.resolve(), events.events.parent)
         self.assertEqual(alias_split.resolve(), early.train.parent)
         self.assertEqual(alias_als.resolve(), a.data.parent)
-        self.assertEqual(artifacts.read_json(alias_split / "manifest.json")["recipe"]["timestamp"], CUTOFF)
+        self.assertEqual(artifacts.read_json(alias_split / "manifest.json")["recipe"]["test_start"], CUTOFF)
         self.assertEqual(artifacts.read_json(alias_als / "manifest.json")["recipe"]["min_rating"], 4)
         self.assertEqual(pl.read_parquet(alias_split / "train.parquet").rows(), pl.read_parquet(a.train).rows())
         self.assertEqual(pl.read_parquet(alias_als / "users.parquet").rows(), pl.read_parquet(a.users).rows())
         self.assertEqual(pl.read_parquet(alias_als / "items.parquet").rows(), pl.read_parquet(a.items).rows())
         np.testing.assert_array_equal(load_npz(alias_als / "user_items.npz").toarray(), load_npz(a.matrix).toarray())
+        final = api.als(early, mode="final", min_rating=4, model_config=self.model)
+        self.assertEqual(api.save_defaults(api.train(final, lambda data, *, factors: factors, factors=64)), {})
+        self.assertNotIn("готово", self.cli(self.books, self.model, "--mode", "final"))
+        self.assertEqual(artifacts.latest(self.root / "model_inputs/als/final", "books").resolve(),
+                         final.data.parent)
         published = [path.readlink() for path in links]
         fresh = self.fresh_process("-c", """
 from pathlib import Path
@@ -159,28 +169,32 @@ with patch.object(api, 'als', inspect):
 
     def test_local_train_and_explicit_recipe(self):
         events = api.transform(api.download(self.books))
-        early = api.split(events, timestamp=CUTOFF)
+        early = api.split(events, validation_start=VALIDATION, timestamp=CUTOFF)
         a = api.als(early, min_rating=4, model_config=self.model)
         self.assertEqual(api.save_defaults(a)[self.books]["preparation.min_rating"], (2, 4))
         train = self.base / "my_train.parquet"
         shutil.copyfile(a.train, train)
         shutil.rmtree(self.root / "raw")
         early.test.unlink()
+        early.validation.unlink()
         local = api.als(train, dataset=self.books, model_config=self.model)
         np.testing.assert_array_equal(load_npz(local.matrix).toarray(), load_npz(a.matrix).toarray())
+
+        with self.assertRaisesRegex(ValueError, "mode=final нужен трёхчастный Split"):
+            api.als(train, dataset=self.books, model_config=self.model, mode="final")
         with self.assertRaisesRegex(ValueError, "Происхождение данных неизвестно"):
             api.save_defaults(local)
-        with self.assertRaisesRegex(ValueError, "timestamp"):
+        with self.assertRaisesRegex(ValueError, "validation_start"):
             api.save_defaults(local.recipe)
-        api.save_defaults(replace(local.recipe, timestamp=CUTOFF))
+        api.save_defaults(replace(local.recipe, validation_start=VALIDATION, timestamp=CUTOFF))
         result = self.fresh_process(self.project / "pipeline/als.py", self.books, self.model,
                                     "--train", train, "--min-rating", "5")
-        self.assertIn("als/books: готово", result)
-        alias = artifacts.latest(self.root / "model_inputs/als", "books")
+        self.assertIn("als/train/books: готово", result)
+        alias = artifacts.latest(self.root / "model_inputs/als/train", "books")
         np.testing.assert_array_equal(load_npz(alias / "user_items.npz").toarray(), [[0, 0, 0], [1, 0, 0]])
 
     def test_failed_save_restores_pair(self):
-        a = api.als(api.split(api.transform(api.download(self.books)), timestamp=CUTOFF),
+        a = api.als(api.split(api.transform(api.download(self.books)), validation_start=VALIDATION, timestamp=CUTOFF),
                     min_rating=4, model_config=self.model)
         chosen = api.train(a, lambda data, *, factors: factors, factors=64)
         before = {path: path.read_bytes() for path in (self.books, self.model)}

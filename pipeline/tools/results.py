@@ -25,9 +25,15 @@ class Events:
 class Split:
     dataset: DatasetConfig
     train: Path
+    validation: Path
     test: Path
-    timestamp: int
+    validation_start: int
+    test_start: int
     from_dataset: bool
+
+    @property
+    def timestamp(self):
+        return self.test_start
 
 
 @dataclass(frozen=True)
@@ -38,6 +44,13 @@ class ExperimentRecipe:
     timestamp: int | None
     min_rating: int | float
     training: dict = field(default_factory=dict)
+    validation_start: int | None = None
+    mode: str = "train"
+    input_versions: dict = field(default_factory=dict)
+
+    @property
+    def test_start(self):
+        return self.timestamp
 
 
 @dataclass(frozen=True)
@@ -47,10 +60,11 @@ class ModelInput:
     users: Path
     items: Path
     recipe: ExperimentRecipe
+    training_files: tuple[Path, ...]
 
     @property
     def train(self):
-        return self.source.train if isinstance(self.source, Split) else self.source
+        return self.training_files[0]
 
     @property
     def matrix(self):
