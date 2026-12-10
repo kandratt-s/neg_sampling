@@ -22,10 +22,13 @@ def select_datasets(paths: Iterable[Path]) -> list[DatasetConfig]:
 def run_cli(
     description: str | None, run_dataset: Callable[..., object], *, models: Iterable[str] = (),
     per_model: bool = False, cutoff: bool = False, min_rating: bool = False, input_arg: str | None = None,
-    partition: bool = False, ranking: bool = False,
-    bind_dataset: Callable[[DatasetConfig], dict[str, Any]] | None = None, **defaults: Any,
+    partition: bool = False, ranking: bool = False, progress: bool | None = None,
+    bind_dataset: Callable[[DatasetConfig], dict[str, Any]] | None = None,
 ) -> int:
-    """Передать параметры этапу. bind_dataset готовит общий вход для всех моделей датасета."""
+    """Разобрать параметры CLI, выполнить этап и вернуть код завершения.
+
+    bind_dataset готовит общий вход для всех выбранных моделей датасета.
+    """
     available_models = tuple(models)
     parser = argparse.ArgumentParser(
         description=description, argument_default=argparse.SUPPRESS, allow_abbrev=False,
@@ -44,7 +47,6 @@ def run_cli(
     if input_arg is not None:
         parser.add_argument(f"--{input_arg}", dest="source", type=Path,
                             help="Локальный входной файл для одного датасета")
-        defaults["publish"] = True
     if partition:
         parser.add_argument("--partition", choices=("validation", "test"),
                             help="Оцениваемая часть разбиения (по умолчанию validation)")
@@ -69,14 +71,17 @@ def run_cli(
         runs = [{"model": name} for name in selected]
     else:
         runs = [{"models": selected}] if available_models else [{}]
-    options = defaults | options
-    failed = False
+    if input_arg is not None:
+        options["publish"] = True
+    if progress is not None:
+        options["progress"] = progress
+    status = 0
     for dataset in datasets:
         try:
             dataset_args = {"dataset": dataset} if bind_dataset is None else bind_dataset(dataset)
             for selection in runs:
                 run_dataset(**dataset_args, **options, **selection)
         except Exception as error:
-            failed = True
+            status = 1
             print(f"{dataset.name}: {error}", file=sys.stderr, flush=True)
-    return int(failed)
+    return status

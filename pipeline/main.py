@@ -20,7 +20,11 @@ def run_pipeline(
     ks: Iterable[int] = evaluate.DEFAULT_KS, negative_samples: int = evaluate.DEFAULT_NEGATIVE_SAMPLES,
     seed: int = evaluate.DEFAULT_SEED, progress: bool = False,
 ) -> dict[str, Path]:
-    """Запустить этапы и вернуть каталоги входов моделей по имени модели."""
+    """Подготовить данные, обучить и оценить выбранные модели датасета.
+
+    partition задаёт обучающие части и часть для оценки. Все модели получают одно разбиение.
+    Возвращается словарь с именами моделей и путями к каталогам их обучающих входов.
+    """
     split.training_mode(partition)
     ks = evaluate.ranking_options(ks, negative_samples, seed)
     selected = tuple(MODEL_STAGES) if models is None else tuple(dict.fromkeys(models))
@@ -30,21 +34,38 @@ def run_pipeline(
     dataset = load_dataset(dataset)
 
     # Проверить границы до возможной загрузки больших исходников.
-    validation_start, test_start = split_boundaries(dataset.options, validation_start=validation_start,
-                                                    test_start=test_start, timestamp=timestamp)
-    events = transform.transform(download.download(dataset), publish=True)
-    holdout = split.split(events, validation_start=validation_start, test_start=test_start, publish=True)
-    prepared = {name: MODEL_STAGES[name].prepare(
-        holdout, min_rating=min_rating, publish=True, partition=partition) for name in selected}
-    saved = {name: train.train(model_input, dataset=dataset, model=name, partition=partition,
-                               publish=True, progress=progress) for name, model_input in prepared.items()}
-    for name, model_file in saved.items():
-        evaluate.evaluate(model_file, holdout, model=name, partition=partition, publish=True,
-                          ks=ks, negative_samples=negative_samples, seed=seed, progress=progress)
-    return {name: model_input.data.parent for name, model_input in prepared.items()}
+    validation_start, test_start = split_boundaries(
+        dataset.options, validation_start=validation_start, test_start=test_start, timestamp=timestamp,
+    )
+    raw = download.download(dataset)
+    events = transform.transform(raw, publish=True)
+    holdout = split.split(
+        events, validation_start=validation_start, test_start=test_start, publish=True,
+    )
+
+    model_inputs = {
+        model: MODEL_STAGES[model].prepare(
+            holdout, min_rating=min_rating, partition=partition, publish=True,
+        )
+        for model in selected
+    }
+    model_files = {
+        model: train.train(
+            prepared, dataset=dataset, model=model, partition=partition, publish=True, progress=progress,
+        )
+        for model, prepared in model_inputs.items()
+    }
+    for model, model_file in model_files.items():
+        evaluate.evaluate(
+            model_file, holdout, model=model, partition=partition, publish=True, progress=progress,
+            ks=ks, negative_samples=negative_samples, seed=seed,
+        )
+
+    return {model: prepared.data.parent for model, prepared in model_inputs.items()}
 
 
 def main() -> int:
+    """Разобрать параметры общего запуска пайплайна и вернуть код завершения CLI."""
     return run_cli(__doc__, run_pipeline, models=MODEL_STAGES, cutoff=True, min_rating=True, partition=True,
                    ranking=True, progress=True)
 

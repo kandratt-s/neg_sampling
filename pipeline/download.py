@@ -41,6 +41,7 @@ class IncompleteDownload(Exception):
 
 
 def show_progress(path: Path, offset: int, size: int) -> None:
+    """Вывести в stderr объём полученных и ожидаемых данных в МиБ."""
     print(f"{path.name}: {offset / 1024**2:.0f} / {size / 1024**2:.0f} МиБ",
           file=sys.stderr, flush=True)
 
@@ -121,6 +122,7 @@ def download_file(url: str, partial: Path, size: int) -> None:
     starts = [prefix, *range((prefix // CHUNK_SIZE + 1) * CHUNK_SIZE, size, CHUNK_SIZE)]
 
     def fetch(start: int) -> Path:
+        """Докачать отдельный диапазон до границы блока и вернуть путь к временному файлу."""
         end = min((start // CHUNK_SIZE + 1) * CHUNK_SIZE, size) - 1
         piece = pieces / str(end)
         # Имя части хранит конец блока. -start нужен при смене начального смещения.
@@ -152,6 +154,7 @@ def download_file(url: str, partial: Path, size: int) -> None:
 
 
 def require_plain_path(path: Path) -> None:
+    """Отклонить символическую ссылку в пути к сырым данным или журналу."""
     if path.is_symlink():
         raise ValueError(f"Символьная ссылка в raw не поддерживается: {path}")
 
@@ -170,6 +173,10 @@ def raw_path(root: Path, configured: Path | str) -> Path:
 
 
 def verify_content(path: Path, size: int, digest: str) -> FileSignature | None:
+    """Сверить размер, SHA-256 и неизменность обычного файла при чтении.
+
+    При успешной проверке вернуть локальную подпись файла, иначе вернуть None.
+    """
     signature = file_signature(path)
     if (signature is not None and signature["size"] == size
             and sha256(path) == digest and file_signature(path) == signature):
@@ -205,6 +212,7 @@ def migrate_legacy(root: Path) -> dict[str, Any]:
 
 
 def journal_files(index: Path) -> dict[str, Any]:
+    """Вернуть записи журнала текущей версии или пустой словарь при несовместимом формате."""
     require_plain_path(index)
     data = read_json(index)
     files = data.get("files")
@@ -212,11 +220,16 @@ def journal_files(index: Path) -> dict[str, Any]:
 
 
 def write_journal(index: Path, files: dict[str, Any]) -> None:
+    """Атомарно записать журнал проверенных файлов с номером версии формата."""
     write_json(index, {"version": JOURNAL_VERSION, "files": files})
 
 
 def _ensure_file(root: Path, source: Mapping[str, Any]) -> tuple[Path, FileSignature]:
-    """Проверить источник по полям path, url, size и sha256 и вернуть локальную подпись."""
+    """Получить путь и локальную подпись исходного файла из секции TOML.
+
+    Переиспользовать проверенный файл, пока совпадают запись журнала и локальная подпись.
+    При необходимости докачать временный файл, проверить SHA-256 и обновить журнал.
+    """
     path = raw_path(root, source["path"])
     size, digest = source["size"], source["sha256"]
     if (type(size) is not int or size <= 0 or not isinstance(digest, str)
@@ -274,12 +287,16 @@ def _ensure_file(root: Path, source: Mapping[str, Any]) -> tuple[Path, FileSigna
 
 
 def ensure_file(root: Path, source: Mapping[str, Any]) -> Path:
+    """Вернуть путь к исходному файлу после проверки или скачивания."""
     path, _ = _ensure_file(root, source)
     return path
 
 
 def download(dataset: DatasetRef) -> Downloaded:
-    """Проверить или скачать исходники и зафиксировать проверенную версию отзывов."""
+    """Проверить или скачать отзывы и метаданные, если они заданы в конфиге.
+
+    Вернуть пути и подпись отзывов, по которой transform сверяет свой вход.
+    """
     config = load_dataset(dataset)
     reviews, signature = _ensure_file(config.root, config.options["reviews"])
     meta = ensure_file(config.root, config.options["meta"]) if "meta" in config.options else None

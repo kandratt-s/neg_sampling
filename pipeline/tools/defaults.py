@@ -5,6 +5,7 @@ import os
 import tomllib
 from collections.abc import Mapping
 from contextlib import ExitStack
+from datetime import timedelta
 from pathlib import Path
 from stat import S_IMODE
 from typing import Any
@@ -15,18 +16,20 @@ from tomlkit.toml_document import TOMLDocument
 from pipeline.train import training_params
 
 from .configs import (
-    DatasetRef, cutoff_ms, cutoff_toml, load_dataset, parse_dataset, rating_threshold, split_boundaries,
+    EPOCH, DatasetRef, cutoff_ms, load_dataset, parse_dataset, rating_threshold, split_boundaries,
 )
 from .files import atomic_path
 
 
 def _same_setting(left: object, right: object) -> bool:
+    """Сравнить значение и тип. В TOML 1, 1.0 и true различаются."""
     return type(left) is type(right) and left == right
 
 
 def _patch(
     document: TOMLDocument, section: tuple[str, ...], values: Mapping[str, Any],
 ) -> dict[str, tuple[Any, Any]]:
+    """Обновить секцию TOML и вернуть прежние и новые значения изменённых полей."""
     target = document
     for key in section:
         if key not in target:
@@ -59,7 +62,11 @@ def save_defaults(
     dataset: DatasetRef, model: str, *, validation_start: int, test_start: int,
     min_rating: int | float, training: dict[str, Any],
 ) -> dict[Path, dict[str, tuple[Any, Any]]]:
-    """Сохранить границы, порог и параметры модели в TOML датасета."""
+    """Атомарно сохранить границы, порог и параметры модели в TOML датасета.
+
+    Сохранить форматирование файла и вернуть пары прежних и новых значений по изменённым полям.
+    При совпадении настроек вернуть пустой словарь.
+    """
     selected = load_dataset(dataset)
     path = selected.path
     boundaries = split_boundaries({}, validation_start=validation_start, test_start=test_start)
@@ -84,7 +91,10 @@ def save_defaults(
             except ValueError:
                 unchanged = False
             if not unchanged:
-                preparation[name] = cutoff_toml(value)
+                try:
+                    preparation[name] = EPOCH + timedelta(milliseconds=value)
+                except OverflowError:
+                    preparation[name] = value
         changes = _patch(document, ("preparation",), preparation)
         if training or current.training_for(model):
             changes.update(_patch(document, ("training", model), training))

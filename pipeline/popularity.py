@@ -18,6 +18,10 @@ from pipeline.tools.model_inputs import Scorer, build_model
 
 
 def write_popularity(pairs: pl.LazyFrame, axes: Mapping[str, pl.LazyFrame], output: Path) -> None:
+    """Посчитать положительные пары по товарам и записать их в Parquet.
+
+    Сохранить порядок обучающего каталога и записать ноль для товаров без положительных пар.
+    """
     counts = pairs.group_by("item_id").agg(pl.len().alias("popularity"))
     (
         axes["item"].join(counts, on="item_id", how="left", maintain_order="left")
@@ -28,6 +32,7 @@ def write_popularity(pairs: pl.LazyFrame, axes: Mapping[str, pl.LazyFrame], outp
 
 DEFAULTS = {}
 OUTPUT = "popularity.parquet"
+# Общая подготовка передаёт положительные пары в счётчик популярности.
 prepare = partial(build_model, model="popularity", output=OUTPUT, writer=write_popularity)
 
 
@@ -38,7 +43,7 @@ def fit(path: Path, params: Mapping[str, Any], report: _Progress) -> dict[str, N
 
 
 def scorer(arrays: Mapping[str, NDArray[Any]], shape: tuple[int, int]) -> Scorer:
-    """Оценивать кандидатов по числу пользователей с положительным сигналом."""
+    """Проверить размер каталога и вернуть функцию, выдающую счётчик каждого кандидата."""
     popularity = arrays["popularity"]
     if popularity.shape != (shape[1],):
         raise ValueError("Размер сохранённых счётчиков не совпадает с каталогом")

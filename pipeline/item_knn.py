@@ -19,12 +19,17 @@ from pipeline.tools.model_inputs import ItemIndices, Scorer, build_model, write_
 
 DEFAULTS = {"neighbors": 20, "num_threads": 4}
 OUTPUT = "item_users.npz"
+# Общая подготовка сохраняет бинарную CSR с товарами по строкам.
 prepare = partial(build_model, model="item_knn", output=OUTPUT,
                   writer=partial(write_csr, row="item", col="user", dtype="bool"))
 
 
 def fit(path: Path, params: Mapping[str, Any], report: _Progress) -> dict[str, NDArray[Any]]:
-    """Построить разреженный граф косинусных соседей из CSR «товары × пользователи»."""
+    """Построить граф косинусных соседей из CSR товаров и пользователей.
+
+    Вернуть массивы CSR для записи в NPZ. На каждом товаре оставить до neighbors соседей,
+    исключив ребро товара к самому себе.
+    """
     from implicit.nearest_neighbours import ItemItemRecommender, normalize
     from scipy.sparse import csr_matrix, load_npz
 
@@ -69,6 +74,7 @@ def scorer(arrays: Mapping[str, NDArray[Any]], shape: tuple[int, int]) -> Scorer
     def score(
         user: int | np.integer[Any], history: ItemIndices, candidates: ItemIndices,
     ) -> NDArray[np.float64]:
+        """Сложить косинусные близости из положительной истории для отсортированных кандидатов."""
         scores = np.zeros(candidates.size)
         for item in history:
             start, end = graph.indptr[item:item + 2]

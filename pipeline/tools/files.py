@@ -15,6 +15,7 @@ FileSignature = dict[str, int]
 
 
 def sha256(path: Path) -> str:
+    """Посчитать SHA-256 по содержимому файла."""
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
@@ -70,5 +71,6 @@ def atomic_path(path: Path) -> Iterator[Path]:
 
 
 def write_json(path: Path, data: dict[str, Any]) -> None:
+    """Атомарно записать словарь в JSON с кодировкой UTF-8."""
     with atomic_path(path) as staged:
         staged.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

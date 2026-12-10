@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from threading import Event, Thread
 from time import perf_counter
-from typing import Any
+from typing import Any, Self
 
 from tqdm import tqdm
 
@@ -34,10 +34,12 @@ def update_link(link: Path, target: Path) -> None:
 
 
 def latest(parent: Path, dataset: str) -> Path:
+    """Вернуть путь ссылки на опубликованный комплект датасета."""
     return parent / "by-dataset" / dataset
 
 
 def _valid_record(record: Any, signature: FileSignature | None) -> bool:
+    """Сверить локальную подпись файла и наличие контрольной суммы в записи."""
     return (signature is not None and isinstance(record, dict) and record.get("local") == signature
             and isinstance(record.get("sha256"), str) and len(record["sha256"]) == 64)
 
@@ -71,6 +73,7 @@ def checked_manifest(
 
 
 def _check_inputs(inputs: Mapping[Path, FileSignature], when: str) -> None:
+    """Прервать этап, если подпись хотя бы одного входного файла изменилась."""
     for path, signature in inputs.items():
         if file_signature(path) != signature:
             raise RuntimeError(f"Вход изменился {when} подготовки: {path}")
@@ -81,13 +84,15 @@ class _Progress:
     label: str
     enabled: bool = False
 
-    def __call__(self, message: str) -> None:
+    def __call__(self: Self, message: str) -> None:
+        """Вывести сообщение этапа в stderr при включённом прогрессе."""
         if self.enabled:
             tqdm.write(f"{self.label}: {message}", file=sys.stderr)
             sys.stderr.flush()
 
     @contextmanager
-    def monitor(self) -> Iterator[None]:
+    def monitor(self: Self) -> Iterator[None]:
+        """Сообщать прошедшее время, пока выполняется этап."""
         if not self.enabled:
             yield
             return
@@ -95,6 +100,7 @@ class _Progress:
         finished = Event()
 
         def heartbeat() -> None:
+            """Печатать статус каждые 30 секунд до сигнала завершения."""
             while not finished.wait(30):
                 self(f"этап выполняется — прошло {perf_counter() - started:.0f} с")
 
@@ -112,7 +118,12 @@ def materialize(
     build: Callable[[Path, _Progress], None], inputs: Mapping[Path, FileSignature], *,
     publish: bool = True, label: str | None = None, progress: bool = False,
 ) -> Path:
-    """Вызвать build(work, report) при промахе кэша и опубликовать готовый комплект."""
+    """Переиспользовать проверенный комплект или собрать его во временном каталоге.
+
+    Хеш recipe определяет ключ кэша. Входы проверяются по локальным подписям.
+    При publish=True ссылка by-dataset переключается на готовый комплект.
+    Возвращается путь к каталогу конкретной версии артефакта.
+    """
     name = f"{label or parent.name}/{dataset}"
     key = hashlib.sha256(json.dumps(recipe, sort_keys=True).encode()).hexdigest()
     versions = parent / "versions" / dataset / key

@@ -12,7 +12,7 @@ import polars as pl
 from pipeline.download import Downloaded, raw_path
 from pipeline.tools.artifacts import input_version, materialize
 from pipeline.tools.cli import run_cli
-from pipeline.tools.configs import DatasetConfig, DatasetRef, dataset_for
+from pipeline.tools.configs import DatasetConfig, DatasetRef, load_dataset
 
 
 EVENTS_VERSION = 1
@@ -33,6 +33,10 @@ class Events:
 
 
 def write_events(raw: Path, work: Path) -> None:
+    """Потоково записать валидные отзывы из JSONL в events.parquet.
+
+    В качестве item_id используется parent_asin. Оценки от 1 до 5 сохраняются.
+    """
     (
         pl.scan_ndjson(raw, schema=REVIEW_SCHEMA)
         .filter(
@@ -50,9 +54,13 @@ def write_events(raw: Path, work: Path) -> None:
 def transform(
     source: Downloaded | Path | str | None = None, *, dataset: DatasetRef | None = None, publish: bool = False,
 ) -> Events:
-    """Сохранить отзывы из Downloaded, локального JSONL или пути из TOML."""
+    """Сохранить отзывы из Downloaded, локального JSONL или пути из TOML.
+
+    Для Downloaded проверить подпись исходника. Вернуть путь к версии events.parquet
+    и конфиг датасета. publish обновляет ссылку на эту версию.
+    """
     downloaded = source if isinstance(source, Downloaded) else None
-    config = dataset_for(dataset, downloaded.dataset if downloaded else None)
+    config = load_dataset(dataset, upstream=downloaded.dataset if downloaded else None)
     if source is None:
         source = raw_path(config.root, config.options["reviews"]["path"])
     raw = downloaded.reviews if downloaded else Path(source)

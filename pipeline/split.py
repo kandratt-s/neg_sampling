@@ -12,7 +12,7 @@ import polars as pl
 
 from pipeline.tools.artifacts import VersionedInput, input_version, latest, materialize
 from pipeline.tools.cli import run_cli
-from pipeline.tools.configs import DatasetConfig, DatasetRef, dataset_for, split_boundaries
+from pipeline.tools.configs import DatasetConfig, DatasetRef, load_dataset, split_boundaries
 from pipeline.tools.files import read_json
 from pipeline.transform import EVENT_SCHEMA, Events
 
@@ -33,6 +33,10 @@ class Split:
 
 
 def write_split(event_path: Path, work: Path, validation_start: int, test_start: int) -> None:
+    """Записать train, validation и test в отдельные Parquet по времени событий.
+
+    Событие на границе попадает в начинающуюся часть. Схема и кратность строк сохраняются.
+    """
     events = pl.scan_parquet(event_path).select(*EVENT_SCHEMA)
     timestamp = pl.col("timestamp")
     validation_start = pl.lit(validation_start, dtype=pl.Int64)
@@ -51,8 +55,12 @@ def split(
     validation_start: int | None = None, test_start: int | None = None, timestamp: int | None = None,
     publish: bool = False,
 ) -> Split:
-    """Разбить Events, локальный или опубликованный Parquet по двум границам в Unix-миллисекундах."""
-    config = dataset_for(dataset, source.dataset if isinstance(source, Events) else None)
+    """Разбить Parquet событий по двум границам в Unix-миллисекундах.
+
+    Границы берутся из аргументов или TOML. source принимает Events, путь к Parquet
+    или None для опубликованных событий. Вернуть пути к трём частям и фактические границы.
+    """
+    config = load_dataset(dataset, upstream=source.dataset if isinstance(source, Events) else None)
     validation_start, test_start = split_boundaries(config.options, validation_start=validation_start,
                                                     test_start=test_start, timestamp=timestamp)
     if source is None:
@@ -99,6 +107,10 @@ def published_split(dataset: DatasetConfig) -> Split:
 
 
 def training_mode(partition: Partition) -> Literal["train", "train_validation"]:
+    """Вернуть имя каталога обучающих артефактов для части оценки.
+
+    validation использует train, test использует train_validation.
+    """
     if partition not in ("validation", "test"):
         raise ValueError("partition должен быть validation или test")
     return "train" if partition == "validation" else "train_validation"

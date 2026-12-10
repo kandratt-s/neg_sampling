@@ -23,12 +23,16 @@ DEFAULTS = {
     "calculate_training_loss": False,
 }
 OUTPUT = "user_items.npz"
+# Общая подготовка сохраняет CSR с пользователями по строкам и товарами по столбцам.
 prepare = partial(build_model, model="als", output=OUTPUT,
                   writer=partial(write_csr, row="user", col="item", dtype="float32"))
 
 
 def fit(path: Path, params: Mapping[str, Any], report: _Progress) -> dict[str, NDArray[Any]]:
-    """Обучить ALS на CSR «пользователи × товары» и вернуть факторы для NPZ."""
+    """Обучить implicit ALS на CSR пользователей и товаров и вернуть факторы для NPZ.
+
+    Для входа без положительных пар возвращаются нулевые факторы нужной размерности.
+    """
     from implicit.cpu.als import AlternatingLeastSquares
     from scipy.sparse import load_npz
     from threadpoolctl import threadpool_limits
@@ -43,6 +47,7 @@ def fit(path: Path, params: Mapping[str, Any], report: _Progress) -> dict[str, N
     iterations = params["iterations"]
 
     def completed(iteration: int, elapsed: float, _loss: float | None) -> None:
+        """Сообщить номер завершённой итерации ALS и её время в секундах."""
         report(f"ALS — итерация {iteration + 1}/{iterations} ({elapsed:.1f} с)")
 
     report(f"обучение ALS — {iterations} итераций, {interactions.nnz:,} положительных пар")
@@ -54,7 +59,10 @@ def fit(path: Path, params: Mapping[str, Any], report: _Progress) -> dict[str, N
 
 
 def scorer(arrays: Mapping[str, NDArray[Any]], shape: tuple[int, int]) -> Scorer:
-    """Построить функцию оценки по скалярному произведению факторов пользователя и товара."""
+    """Проверить размеры факторов ALS и построить функцию оценки кандидатов.
+
+    Балл товара равен скалярному произведению его факторов с факторами пользователя.
+    """
     users, items = shape
     user_factors, item_factors = arrays["user_factors"], arrays["item_factors"]
     if (user_factors.ndim != 2 or item_factors.ndim != 2

@@ -7,7 +7,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 CONFIGS = Path(__file__).resolve().parents[2] / "configs"
 EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
@@ -20,10 +20,11 @@ class DatasetConfig:
     options: dict[str, Any] = field(repr=False)
 
     @property
-    def name(self) -> str:
+    def name(self: Self) -> str:
+        """Вернуть имя датасета из имени TOML-файла."""
         return self.path.stem
 
-    def training_for(self, model: str) -> dict[str, Any]:
+    def training_for(self: Self, model: str) -> dict[str, Any]:
         """Вернуть независимую копию параметров модели для этого датасета."""
         training = table(self.options, "training", self.path)
         return deepcopy(table(training, model, self.path))
@@ -33,6 +34,7 @@ DatasetRef = DatasetConfig | Path | str
 
 
 def read_toml(path: Path) -> dict[str, Any]:
+    """Прочитать TOML-файл в словарь."""
     with path.open("rb") as stream:
         return tomllib.load(stream)
 
@@ -47,30 +49,28 @@ def dataset_path(dataset: DatasetRef) -> Path:
 
 
 def parse_dataset(path: Path, options: dict[str, Any]) -> DatasetConfig:
+    """Проверить обязательные поля и разрешить корень данных относительно TOML."""
     if "reviews" not in options or not isinstance(options.get("root"), str):
         raise ValueError(f"{path}: укажите root и секцию reviews в TOML датасета")
     return DatasetConfig(path, (path.parent / options["root"]).resolve(), options)
 
 
-def load_dataset(dataset: DatasetRef) -> DatasetConfig:
-    if isinstance(dataset, DatasetConfig):
-        return dataset
-    path = dataset_path(dataset)
-    return parse_dataset(path, read_toml(path))
-
-
-def dataset_for(dataset: DatasetRef | None, upstream: DatasetConfig | None = None) -> DatasetConfig:
-    """Унаследовать конфиг входа или загрузить явно указанный."""
+def load_dataset(dataset: DatasetRef | None, *, upstream: DatasetConfig | None = None) -> DatasetConfig:
+    """Загрузить конфиг или взять его из входного артефакта, проверив совпадение путей."""
     if upstream is not None:
         if dataset is not None and dataset_path(dataset) != upstream.path:
             raise ValueError("Переданный датасет не совпадает с происхождением входа")
         return upstream
     if dataset is None:
         raise ValueError("Укажите dataset с именем датасета или путём к TOML")
-    return load_dataset(dataset)
+    if isinstance(dataset, DatasetConfig):
+        return dataset
+    path = dataset_path(dataset)
+    return parse_dataset(path, read_toml(path))
 
 
 def table(config: Mapping[str, Any], name: str, path: Path | None = None) -> dict[str, Any]:
+    """Взять именованную таблицу TOML. Для отсутствующей вернуть пустой словарь."""
     value = config.get(name, {})
     if not isinstance(value, dict):
         prefix = f"{path}: " if path is not None else ""
@@ -111,14 +111,8 @@ def split_boundaries(
     return validation_start, test_start
 
 
-def cutoff_toml(timestamp: int) -> datetime | int:
-    try:
-        return EPOCH + timedelta(milliseconds=timestamp)
-    except OverflowError:
-        return timestamp
-
-
 def rating_threshold(config: Mapping[str, Any], min_rating: int | float | None = None) -> int | float:
+    """Проверить порог положительной оценки из аргумента или секции preparation."""
     if min_rating is None:
         min_rating = table(config, "preparation").get("min_rating")
         if min_rating is None:
