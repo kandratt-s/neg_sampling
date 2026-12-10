@@ -22,9 +22,10 @@ def select_datasets(paths: Iterable[Path]) -> list[DatasetConfig]:
 def run_cli(
     description: str | None, run_dataset: Callable[..., object], *, models: Iterable[str] = (),
     per_model: bool = False, cutoff: bool = False, min_rating: bool = False, input_arg: str | None = None,
-    partition: bool = False, ranking: bool = False, **defaults: Any,
+    partition: bool = False, ranking: bool = False,
+    bind_dataset: Callable[[DatasetConfig], dict[str, Any]] | None = None, **defaults: Any,
 ) -> int:
-    """Передать параметры этапу и вернуть код 1, если обработка датасета завершилась ошибкой."""
+    """Передать параметры этапу. bind_dataset готовит общий вход для всех моделей датасета."""
     available_models = tuple(models)
     parser = argparse.ArgumentParser(
         description=description, argument_default=argparse.SUPPRESS, allow_abbrev=False,
@@ -72,8 +73,9 @@ def run_cli(
     failed = False
     for dataset in datasets:
         try:
+            dataset_args = {"dataset": dataset} if bind_dataset is None else bind_dataset(dataset)
             for selection in runs:
-                run_dataset(dataset=dataset, **options, **selection)
+                run_dataset(**dataset_args, **options, **selection)
         except Exception as error:
             failed = True
             print(f"{dataset.name}: {error}", file=sys.stderr, flush=True)

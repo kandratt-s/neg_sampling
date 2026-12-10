@@ -17,12 +17,10 @@ from tqdm import tqdm
 from pipeline.split import Partition, Split, published_split, training_inputs, training_mode
 from pipeline.tools.artifacts import _Progress, checked_manifest, input_version, latest, materialize
 from pipeline.tools.cli import run_cli, select_datasets
-from pipeline.tools.configs import (
-    DatasetConfig, DatasetRef, dataset_for, load_dataset, rating_threshold,
-)
+from pipeline.tools.configs import DatasetRef, dataset_for, load_dataset, rating_threshold
 from pipeline.tools.files import read_json, write_json
 from pipeline.tools.model_inputs import ItemIndices, Scorer, axis
-from pipeline.train import MODEL_FILE, MODEL_STAGES, TRAIN_VERSION, model_folder
+from pipeline.train import MODEL_FILE, MODEL_STAGES, TRAIN_VERSION
 
 
 if TYPE_CHECKING:
@@ -86,6 +84,11 @@ def ranking_metrics(
     """Ранжировать кандидатов и вернуть число пользователей и метрики для каждого K."""
     rng = np.random.default_rng(seed)
     users, starts = np.unique(relevant["user_idx"].to_numpy(), return_index=True)
+    count = int(users.size)
+    if not count:
+        report("ранжирование — 0/0 пользователей")
+        return 0, {f"{name}@{k}": None for name in METRIC_NAMES for k in ks}
+
     offsets = np.append(starts, relevant.height)
     history_users = history["user_idx"].to_numpy()
     left = np.searchsorted(history_users, users, side="left")
@@ -103,11 +106,8 @@ def ranking_metrics(
     ideal = np.concatenate(([0.0], np.cumsum(discounts)))
     recall, ndcg = np.zeros(len(ks)), np.zeros(len(ks))
 
-    count = int(users.size)
-    if not count:
-        report("ранжирование — 0/0 пользователей")
     for row, user in enumerate(tqdm(users, desc=f"{report.label}: ранжирование", unit="польз.",
-                                    disable=not report.enabled or not count)):
+                                    disable=not report.enabled)):
         truth = relevant_items[offsets[row]:offsets[row + 1]]
         window = slice(left[row], right[row])
         seen = seen_items[window]
@@ -124,12 +124,10 @@ def ranking_metrics(
 
     metrics = {}
     for name, totals in (("Recall", recall), ("NDCG", ndcg)):
-        metrics.update({f"{name}@{k}": float(total / count) if count else None
-                        for k, total in zip(ks, totals)})
+        metrics.update({f"{name}@{k}": float(total / count) for k, total in zip(ks, totals)})
     for k in ks:
-        metrics[f"Coverage@{k}"] = (
-            np.count_nonzero(best_rank <= min(k, max_rank)) / catalog_size if count else None
-        )
+        covered = np.count_nonzero(best_rank <= min(k, max_rank))
+        metrics[f"Coverage@{k}"] = covered / catalog_size
     return count, metrics
 
 
@@ -157,60 +155,68 @@ def evaluate(
         raise ValueError(f"Неизвестная модель {model!r}. Доступны: {', '.join(MODEL_STAGES)}")
     mode = training_mode(partition)
     ks = ranking_options(ks, negative_samples, seed)
-    published = source is None
-    if published:
+    manifest = None
+    if source is None:
         if model is None:
             raise ValueError("Укажите путь к NPZ или имя модели")
-        source = latest(model_folder(dataset.root / "trained", model, partition), dataset.name) / MODEL_FILE
-    path, signature, model_version = input_version(Path(source), "train")
+        path = (latest(dataset.root / "trained" / model / mode, dataset.name) / MODEL_FILE).resolve()
+        manifest = checked_manifest(path.parent, (MODEL_FILE,))
+        if not manifest:
+            if not path.is_file():
+                raise FileNotFoundError(f"Нет входного файла: {path}. Сначала запустите pipeline.train.")
+            raise ValueError(f"{path}: опубликованная модель изменилась. Повторно запустите pipeline.train.")
+        record = manifest["files"][MODEL_FILE]
+        signature, model_version = record["local"], {"sha256": record["sha256"]}
+    else:
+        path, signature, model_version = input_version(Path(source), "train")
+
     with np.load(path, allow_pickle=False) as arrays:
         metadata = json.loads(arrays["metadata"].item())
-    if (not isinstance(metadata, dict) or metadata.get("version") != TRAIN_VERSION or metadata.get("mode") != mode
-            or metadata.get("dataset") != dataset.name):
-        raise ValueError(f"{path}: для {dataset.name}/{partition} нужен артефакт обучения в режиме {mode}")
-    name = metadata.get("model")
-    if name not in MODEL_STAGES or (model is not None and name != model):
-        raise ValueError(f"{path}: тип сохранённой модели не совпадает с выбранной моделью или не поддерживается")
-    if published:
-        recipe = {key: value for key, value in metadata.items() if key != "training_seconds"}
-        if not checked_manifest(path.parent, (MODEL_FILE,), recipe=recipe):
-            raise ValueError(f"{path}: опубликованная модель изменилась. Повторно запустите pipeline.train.")
+        if (not isinstance(metadata, dict) or metadata.get("version") != TRAIN_VERSION
+                or metadata.get("mode") != mode or metadata.get("dataset") != dataset.name):
+            raise ValueError(f"{path}: для {dataset.name}/{partition} нужен артефакт обучения в режиме {mode}")
+        name = metadata.get("model")
+        if name not in MODEL_STAGES or (model is not None and name != model):
+            raise ValueError(f"{path}: тип сохранённой модели не совпадает с выбранной моделью или не поддерживается")
+        if manifest is not None:
+            training_recipe = {key: value for key, value in metadata.items() if key != "training_seconds"}
+            if manifest.get("recipe") != training_recipe:
+                raise ValueError(f"{path}: опубликованная модель изменилась. Повторно запустите pipeline.train.")
 
-    holdout = published_split(dataset) if holdout is None else holdout
-    train = training_inputs(holdout, dataset, partition)
-    if metadata["inputs"] != {part: version for part, (_, _, version) in train.items()}:
-        raise ValueError(f"{path}: модель обучена на другом разбиении")
-    heldout, holdout_signature, holdout_version = input_version(getattr(holdout, partition), "split")
-    threshold = rating_threshold({}, metadata["min_rating"])
-    settings = {"partition": partition, "k": ks, "negative_samples": negative_samples, "seed": seed}
-    recipe = {"version": EVALUATION_VERSION, "model": model_version, "holdout": holdout_version,
-              "validation_start": holdout.validation_start, "test_start": holdout.test_start,
-              "numpy": np.__version__, "polars": pl.__version__, **settings}
+        holdout = published_split(dataset) if holdout is None else holdout
+        train = training_inputs(holdout, dataset, partition)
+        if metadata["inputs"] != {part: version for part, (_, _, version) in train.items()}:
+            raise ValueError(f"{path}: модель обучена на другом разбиении")
+        heldout, holdout_signature, holdout_version = input_version(getattr(holdout, partition), "split")
+        threshold = rating_threshold({}, metadata["min_rating"])
+        settings = {"partition": partition, "k": ks, "negative_samples": negative_samples, "seed": seed}
+        recipe = {"version": EVALUATION_VERSION, "model": model_version, "holdout": holdout_version,
+                  "validation_start": holdout.validation_start, "test_start": holdout.test_start,
+                  "numpy": np.__version__, "polars": pl.__version__, **settings}
 
-    def build(work: Path, report: _Progress) -> None:
-        report("подготовка истории и релевантных товаров")
-        shape, history, relevant, positive_pairs = evaluation_data(
-            [train_path for train_path, _, _ in train.values()], heldout, threshold)
-        report(f"загрузка {path.name}")
-        with np.load(path, allow_pickle=False) as arrays:
+        def build(work: Path, report: _Progress) -> None:
+            report("подготовка истории и релевантных товаров")
+            shape, history, relevant, positive_pairs = evaluation_data(
+                [train_path for train_path, _, _ in train.values()], heldout, threshold)
+            report(f"загрузка {path.name}")
             score = MODEL_STAGES[name].scorer(arrays, shape)
-        with threadpool_limits(limits=1, user_api="blas"):
-            count, metrics = ranking_metrics(score, shape, history, relevant, ks, negative_samples, seed,
-                                             report=report)
-        write_json(work / METRICS_FILE, {
-            "dataset": dataset.name, "model": name, "model_file": str(path),
-            **settings, "training": metadata["training"], "training_seconds": metadata["training_seconds"],
-            "min_rating": threshold,
-            "users_evaluated": count, "items_in_catalog": shape[1], "positive_pairs_in_holdout": positive_pairs,
-            "eligible_positive_pairs": relevant.height, "metrics": metrics,
-        })
+            with threadpool_limits(limits=1, user_api="blas"):
+                count, metrics = ranking_metrics(score, shape, history, relevant, ks, negative_samples, seed,
+                                                 report=report)
+            write_json(work / METRICS_FILE, {
+                "dataset": dataset.name, "model": name, "model_file": str(path),
+                **settings, "training": metadata["training"], "training_seconds": metadata["training_seconds"],
+                "min_rating": threshold,
+                "users_evaluated": count, "items_in_catalog": shape[1], "positive_pairs_in_holdout": positive_pairs,
+                "eligible_positive_pairs": relevant.height, "metrics": metrics,
+            })
 
-    inputs = {path: signature, heldout: holdout_signature}
-    inputs.update({train_path: local for train_path, local, _ in train.values()})
-    folder = materialize(model_folder(dataset.root / "runs", name, partition), dataset.name,
-                         recipe, (METRICS_FILE,), build, inputs, publish=publish,
-                         label=f"runs/{name}/{partition}", progress=progress)
-    return folder / METRICS_FILE
+        inputs = {path: signature, heldout: holdout_signature}
+        inputs.update({train_path: local for train_path, local, _ in train.values()})
+        return materialize(
+            dataset.root / "runs" / name / mode, dataset.name, recipe, (METRICS_FILE,), build, inputs,
+            publish=publish, label=f"runs/{name}/{partition}", progress=progress,
+        ) / METRICS_FILE
 
 
 def plot_model_metrics(
@@ -227,7 +233,7 @@ def plot_model_metrics(
     if model not in MODEL_STAGES:
         raise ValueError(f"Неизвестная модель {model!r}. Доступны: {', '.join(MODEL_STAGES)}")
     config = load_dataset(dataset)
-    folder = model_folder(config.root / "runs", model, partition)
+    folder = config.root / "runs" / model / training_mode(partition)
     path = Path(report) if report is not None else latest(folder, config.name) / METRICS_FILE
     data = read_json(path)
     ks = sorted(data.get("k", ()))
@@ -285,13 +291,9 @@ def plot_metrics(*, dataset: DatasetRef | None = None, partition: Partition = "v
     return figure
 
 
-def evaluate_models(dataset: DatasetConfig, models: Iterable[str], **options: Any) -> None:
-    """Оценить модели на одном опубликованном разбиении с параметрами evaluate."""
-    holdout = published_split(dataset)
-    for model in models:
-        evaluate(holdout=holdout, model=model, **options)
-
-
 if __name__ == "__main__":
-    raise SystemExit(run_cli(__doc__, evaluate_models, models=MODEL_STAGES, input_arg="model-file",
-                             partition=True, ranking=True, progress=True))
+    raise SystemExit(run_cli(
+        __doc__, evaluate, models=MODEL_STAGES, per_model=True, input_arg="model-file",
+        partition=True, ranking=True, progress=True,
+        bind_dataset=lambda dataset: {"holdout": published_split(dataset)},
+    ))

@@ -25,11 +25,6 @@ MODEL_FILE = "model.npz"
 TRAIN_VERSION = 1
 
 
-def model_folder(root: Path, model: str, partition: Partition) -> Path:
-    """Разделить артефакты по имени модели и режиму разбиения."""
-    return root / model / training_mode(partition)
-
-
 def training_params(model: str, dataset: DatasetConfig, overrides: dict[str, Any]) -> dict[str, Any]:
     """Проверить параметры после слияния встроенных значений, TOML и аргументов вызова."""
     if model not in MODEL_STAGES:
@@ -42,8 +37,8 @@ def training_params(model: str, dataset: DatasetConfig, overrides: dict[str, Any
     for name, value in params.items():
         expected = type(defaults[name])
         if expected is float:
-            valid = type(value) in (float, int) and 0 <= value < float("inf")
-            valid = valid and (value > 0 or name == "regularization")
+            valid = (type(value) in (float, int) and 0 <= value < float("inf")
+                     and (value > 0 or name == "regularization"))
         elif expected is int:
             minimum = 0 if name in ("num_threads", "random_state") else 1
             valid = type(value) is int and minimum <= value <= np.iinfo(np.int32).max
@@ -67,11 +62,9 @@ def train(
     params = training_params(model, dataset, overrides)
     stage = MODEL_STAGES[model]
     output = stage.OUTPUT
-    if isinstance(source, ModelInput):
-        source = source.data
     if source is None:
         source = latest(dataset.root / "model_inputs" / model / mode, dataset.name) / output
-    data = Path(source).resolve()
+    data = (source.data if isinstance(source, ModelInput) else Path(source)).resolve()
     manifest = checked_manifest(data.parent, (output, "users.parquet", "items.parquet"))
     prepared = manifest.get("recipe")
     if (data.name != output or not isinstance(prepared, dict) or prepared.get("mode") != mode
@@ -92,10 +85,10 @@ def train(
         report(f"запись {MODEL_FILE}")
         np.savez(work / MODEL_FILE, metadata=json.dumps(metadata), **arrays)
 
-    folder = materialize(model_folder(dataset.root / "trained", model, partition), dataset.name,
-                         recipe, (MODEL_FILE,), build, {data: record["local"]}, publish=publish,
-                         label=f"trained/{model}/{mode}", progress=progress)
-    return folder / MODEL_FILE
+    return materialize(
+        dataset.root / "trained" / model / mode, dataset.name, recipe, (MODEL_FILE,), build,
+        {data: record["local"]}, publish=publish, label=f"trained/{model}/{mode}", progress=progress,
+    ) / MODEL_FILE
 
 
 if __name__ == "__main__":
