@@ -4,9 +4,12 @@ import re
 import shutil
 import sys
 import time
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 from http.client import HTTPException
 from pathlib import Path
+from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
@@ -15,9 +18,8 @@ if not __package__:  # python pipeline/download.py
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from pipeline.tools.cli import run_cli
-from pipeline.tools.configs import load_dataset
-from pipeline.tools.files import file_signature, locked, read_json, sha256, write_json
-from pipeline.tools.results import Downloaded
+from pipeline.tools.configs import DatasetConfig, DatasetRef, load_dataset
+from pipeline.tools.files import FileSignature, file_signature, locked, read_json, sha256, write_json
 
 
 CHUNK_SIZE = 64 * 1024**2
@@ -26,16 +28,25 @@ WORKERS = 8
 JOURNAL_VERSION = 1
 
 
+@dataclass(frozen=True)
+class Downloaded:
+    dataset: DatasetConfig
+    reviews: Path
+    meta: Path | None
+    review_signature: FileSignature = field(repr=False)
+
+
 class IncompleteDownload(Exception):
     pass
 
 
-def show_progress(path, offset, size):
+def show_progress(path: Path, offset: int, size: int) -> None:
     print(f"{path.name}: {offset / 1024**2:.0f} / {size / 1024**2:.0f} МиБ",
           file=sys.stderr, flush=True)
 
 
-def download_chunk(url, partial, offset, end, size, start):
+def download_chunk(url: str, partial: Path, offset: int, end: int, size: int, start: int) -> None:
+    """Дополнить часть файла байтами от offset до end включительно. start — начало этой части."""
     position = offset - start
     if urlsplit(url).hostname == "huggingface.co":
         # У каждого диапазона свой URL, чтобы CDN вернул подходящий редирект.
@@ -71,7 +82,8 @@ def download_chunk(url, partial, offset, end, size, start):
                     raise IncompleteDownload("Слишком низкая скорость передачи")
 
 
-def download_range(url, partial, start, end, size):
+def download_range(url: str, partial: Path, start: int, end: int, size: int) -> None:
+    """Повторять запрос оставшихся байтов диапазона, сохраняя уже записанную часть."""
     failures = 0
     while True:
         received = partial.stat().st_size if partial.exists() else 0
@@ -93,7 +105,8 @@ def download_range(url, partial, start, end, size):
             time.sleep(delay)
 
 
-def download_file(url, partial, size):
+def download_file(url: str, partial: Path, size: int) -> None:
+    """Докачать временный файл. Для Hugging Face диапазоны загружаются параллельно."""
     if urlsplit(url).hostname != "huggingface.co":
         download_range(url, partial, 0, size - 1, size)
         return
@@ -107,7 +120,7 @@ def download_file(url, partial, size):
     # Первый диапазон может начинаться посередине блока, если .part уже существовал.
     starts = [prefix, *range((prefix // CHUNK_SIZE + 1) * CHUNK_SIZE, size, CHUNK_SIZE)]
 
-    def fetch(start):
+    def fetch(start: int) -> Path:
         end = min((start // CHUNK_SIZE + 1) * CHUNK_SIZE, size) - 1
         piece = pieces / str(end)
         # Имя части хранит конец блока. -start нужен при смене начального смещения.
@@ -138,12 +151,13 @@ def download_file(url, partial, size):
     shutil.rmtree(pieces)
 
 
-def require_plain_path(path):
+def require_plain_path(path: Path) -> None:
     if path.is_symlink():
         raise ValueError(f"Символьная ссылка в raw не поддерживается: {path}")
 
 
-def raw_path(root, configured):
+def raw_path(root: Path, configured: Path | str) -> Path:
+    """Разрешить относительный путь внутри raw и проверить компоненты на символические ссылки."""
     relative = Path(configured)
     if (len(relative.parts) < 2 or relative.parts[0] != "raw" or ".." in relative.parts
             or relative.parts[1] in {"verified.json", "verified.jsonl", "verified.lock"}):
@@ -155,7 +169,7 @@ def raw_path(root, configured):
     return path
 
 
-def verify_content(path, size, digest):
+def verify_content(path: Path, size: int, digest: str) -> FileSignature | None:
     signature = file_signature(path)
     if (signature is not None and signature["size"] == size
             and sha256(path) == digest and file_signature(path) == signature):
@@ -163,7 +177,8 @@ def verify_content(path, size, digest):
     return None
 
 
-def migrate_legacy(root):
+def migrate_legacy(root: Path) -> dict[str, Any]:
+    """Перенести из старого журнала только записи, совпадающие с локальным файлом."""
     legacy = root / "raw/verified.jsonl"
     require_plain_path(legacy)
     try:
@@ -189,18 +204,19 @@ def migrate_legacy(root):
     return files
 
 
-def journal_files(index):
+def journal_files(index: Path) -> dict[str, Any]:
     require_plain_path(index)
     data = read_json(index)
     files = data.get("files")
     return files if data.get("version") == JOURNAL_VERSION and isinstance(files, dict) else {}
 
 
-def write_journal(index, files):
+def write_journal(index: Path, files: dict[str, Any]) -> None:
     write_json(index, {"version": JOURNAL_VERSION, "files": files})
 
 
-def _ensure_file(root, source):
+def _ensure_file(root: Path, source: Mapping[str, Any]) -> tuple[Path, FileSignature]:
+    """Проверить источник по полям path, url, size и sha256 и вернуть локальную подпись."""
     path = raw_path(root, source["path"])
     size, digest = source["size"], source["sha256"]
     if (type(size) is not int or size <= 0 or not isinstance(digest, str)
@@ -227,20 +243,21 @@ def _ensure_file(root, source):
 
         partial = path.with_suffix(f".{digest[:16]}.part")
         require_plain_path(partial)
-        if partial.exists() and partial.stat().st_size > size:
-            partial.unlink()
         offset = partial.stat().st_size if partial.exists() else 0
+        if offset > size:
+            partial.unlink()
+            offset = 0
         show_progress(path, offset, size)
-        download_file(source["url"], partial, size)
-        signature = verify_content(partial, size, digest)
-        if signature is None and offset:
-            print(f"{path.name}: неверный SHA-256, повтор с начала", file=sys.stderr, flush=True)
-            partial.unlink(missing_ok=True)
+        while True:
             download_file(source["url"], partial, size)
             signature = verify_content(partial, size, digest)
-        if signature is None:
+            if signature is not None:
+                break
             partial.unlink(missing_ok=True)
-            raise ValueError(f"Размер или SHA-256 скачанного файла отличается от конфига: {path}")
+            if not offset:
+                raise ValueError(f"Размер или SHA-256 скачанного файла отличается от конфига: {path}")
+            print(f"{path.name}: неверный SHA-256, повтор с начала", file=sys.stderr, flush=True)
+            offset = 0
         partial.replace(path)
         # Переименование меняет ctime. Остальные признаки файла должны совпасть.
         published = file_signature(path)
@@ -256,12 +273,12 @@ def _ensure_file(root, source):
         return path, published
 
 
-def ensure_file(root, source):
+def ensure_file(root: Path, source: Mapping[str, Any]) -> Path:
     path, _ = _ensure_file(root, source)
     return path
 
 
-def download(dataset):
+def download(dataset: DatasetRef) -> Downloaded:
     """Проверить или скачать исходники и зафиксировать проверенную версию отзывов."""
     config = load_dataset(dataset)
     reviews, signature = _ensure_file(config.root, config.options["reviews"])

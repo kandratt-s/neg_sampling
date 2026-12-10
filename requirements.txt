@@ -2,3 +2,7 @@ polars==2.2.0
 numpy==1.26.4
 scipy==1.17.1
 tomlkit==0.13.3
+implicit==0.7.3
+threadpoolctl==3.8.0
+tqdm==4.70.1
+matplotlib==3.10.8

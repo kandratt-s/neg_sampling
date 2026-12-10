@@ -3,30 +3,46 @@
 import hashlib
 import json
 import os
+import sys
 import tempfile
+from collections.abc import Callable, Collection, Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
+from threading import Event, Thread
+from time import perf_counter
+from typing import Any
 
-from .files import file_signature, locked, read_json, sha256, write_json
+from tqdm import tqdm
+
+from .files import FileSignature, atomic_path, file_signature, locked, read_json, sha256, write_json
 
 
-def update_link(link, target):
+VersionedInput = tuple[Path, FileSignature, dict[str, Any]]
+
+
+def update_link(link: Path, target: Path) -> None:
+    """Атомарно переключить относительную ссылку на новую директорию."""
     link.parent.mkdir(parents=True, exist_ok=True)
     relative = Path(os.path.relpath(target, link.parent))
     if link.is_symlink() and link.readlink() == relative:
         return
     if link.exists() and not link.is_symlink():
         raise FileExistsError(f"Путь для ссылки занят: {link}")
-    with tempfile.TemporaryDirectory(dir=link.parent) as temp:
-        new_link = Path(temp) / "link"
-        new_link.symlink_to(relative, target_is_directory=True)
-        new_link.replace(link)
+    with atomic_path(link) as staged:
+        staged.symlink_to(relative, target_is_directory=True)
 
 
-def latest(parent, dataset):
+def latest(parent: Path, dataset: str) -> Path:
     return parent / "by-dataset" / dataset
 
 
-def input_version(path, producer):
+def _valid_record(record: Any, signature: FileSignature | None) -> bool:
+    return (signature is not None and isinstance(record, dict) and record.get("local") == signature
+            and isinstance(record.get("sha256"), str) and len(record["sha256"]) == 64)
+
+
+def input_version(path: Path, producer: str) -> VersionedInput:
     """Зафиксировать вход. У артефакта с действующей подписью брать версию из его манифеста."""
     path = path.resolve()
     signature = file_signature(path)
@@ -35,50 +51,86 @@ def input_version(path, producer):
     if producer != "download":
         files = read_json(path.parent / "manifest.json").get("files")
         record = files.get(path.name) if isinstance(files, dict) else None
-        if isinstance(record, dict) and record.get("local") == signature:
-            digest = record.get("sha256")
-            if isinstance(digest, str) and len(digest) == 64:
-                return path, signature, {"sha256": digest}
+        if _valid_record(record, signature):
+            return path, signature, {"sha256": record["sha256"]}
     return path, signature, {"path": str(path), "local": signature}
 
 
-def load_cached(folder, recipe, outputs):
+def checked_manifest(
+    folder: Path, outputs: Collection[str], *, recipe: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Вернуть манифест комплекта, если записи соответствуют файлам и заданному рецепту."""
     manifest = read_json(folder / "manifest.json")
     files = manifest.get("files")
-    if manifest.get("recipe") != recipe or not isinstance(files, dict) or set(files) != set(outputs):
-        return False
-    for name in outputs:
-        record = files[name]
-        signature = file_signature(folder / name)
-        if (not isinstance(record, dict) or signature is None or record.get("local") != signature
-                or not isinstance(record.get("sha256"), str) or len(record["sha256"]) != 64):
-            return False
-    return True
+    if recipe is not None and manifest.get("recipe") != recipe:
+        return {}
+    if (not isinstance(files, dict) or set(files) != set(outputs)
+            or not all(_valid_record(record, file_signature(folder / name)) for name, record in files.items())):
+        return {}
+    return manifest
 
 
-def _check_inputs(inputs, when):
+def _check_inputs(inputs: Mapping[Path, FileSignature], when: str) -> None:
     for path, signature in inputs.items():
         if file_signature(path) != signature:
             raise RuntimeError(f"Вход изменился {when} подготовки: {path}")
 
 
-def materialize(parent, dataset, recipe, outputs, build, inputs, *, publish=True, label=None):
-    """Сохранить версию комплекта и при необходимости переключить ссылку CLI."""
+@dataclass(frozen=True)
+class _Progress:
+    label: str
+    enabled: bool = False
+
+    def __call__(self, message: str) -> None:
+        if self.enabled:
+            tqdm.write(f"{self.label}: {message}", file=sys.stderr)
+            sys.stderr.flush()
+
+    @contextmanager
+    def monitor(self) -> Iterator[None]:
+        if not self.enabled:
+            yield
+            return
+        started = perf_counter()
+        finished = Event()
+
+        def heartbeat() -> None:
+            while not finished.wait(30):
+                self(f"этап выполняется — прошло {perf_counter() - started:.0f} с")
+
+        worker = Thread(target=heartbeat, daemon=True)
+        worker.start()
+        try:
+            yield
+        finally:
+            finished.set()
+            worker.join()
+
+
+def materialize(
+    parent: Path, dataset: str, recipe: dict[str, Any], outputs: Collection[str],
+    build: Callable[[Path, _Progress], None], inputs: Mapping[Path, FileSignature], *,
+    publish: bool = True, label: str | None = None, progress: bool = False,
+) -> Path:
+    """Вызвать build(work, report) при промахе кэша и опубликовать готовый комплект."""
     name = f"{label or parent.name}/{dataset}"
     key = hashlib.sha256(json.dumps(recipe, sort_keys=True).encode()).hexdigest()
     versions = parent / "versions" / dataset / key
     versions.mkdir(parents=True, exist_ok=True)
-    with locked(versions.parent / ".lock"):
+    report = _Progress(name, enabled=progress)
+    on_wait = (lambda: report("ожидание другого запуска этого этапа")) if report.enabled else None
+    with locked(versions.parent / ".lock", on_wait=on_wait):
         _check_inputs(inputs, "до начала")
         pointer = versions / "current"
         folder = pointer.resolve()
-        if load_cached(folder, recipe, outputs):
+        if checked_manifest(folder, outputs, recipe=recipe):
             action = "пропуск"
         else:
-            with tempfile.TemporaryDirectory(dir=versions, prefix=".tmp-") as temp:
+            with tempfile.TemporaryDirectory(dir=versions, prefix=".tmp-") as temp, report.monitor():
                 work = Path(temp) / "result"
                 work.mkdir()
-                build(work)
+                build(work, report)
+                report("проверка контрольных сумм")
                 files = {name: {"sha256": sha256(work / name), "local": file_signature(work / name)}
                          for name in outputs}
                 write_json(work / "manifest.json", {"recipe": recipe, "files": files})

@@ -2,71 +2,78 @@
 
 import argparse
 import sys
+from collections.abc import Callable, Iterable
 from pathlib import Path
+from typing import Any
 
-from .configs import CONFIGS, config_locks, parse_dataset, parse_model, read_toml
-
-
-def select_configs(paths, *, default_models=True, model=None):
-    explicit = tuple(dict.fromkeys(path.resolve() for path in paths))
-    dataset_defaults = sorted(path.resolve() for path in (CONFIGS / "datasets").glob("*.toml"))
-    model_defaults = sorted(path.resolve() for path in (CONFIGS / "models").glob("*.toml"))
-    datasets, models = [], []
-    with config_locks([*explicit, *dataset_defaults, *model_defaults]):
-        for path in explicit:
-            config = read_toml(path)
-            if "model" in config:
-                models.append(parse_model(path, config))
-            else:
-                datasets.append(parse_dataset(path, config))
-        if not datasets:
-            datasets = [parse_dataset(path, read_toml(path)) for path in dataset_defaults]
-        if not models and (default_models or model is not None):
-            defaults = model_defaults if default_models else [CONFIGS / "models" / f"{model}.toml"]
-            models = [parse_model(path, read_toml(path)) for path in defaults]
-    if not datasets or (default_models and not models):
-        raise ValueError("Не найдены конфиги датасетов или моделей")
-    return datasets, models
+from .configs import CONFIGS, DatasetConfig, load_dataset
 
 
-def run_cli(description, run_dataset, *, model=None, orchestrator=False, cutoff=False, input_arg=None):
-    parser = argparse.ArgumentParser(description=description)
-    parser.add_argument("configs", type=Path, nargs="*",
-                        help="TOML датасетов и моделей. Для пропущенного вида действуют значения по умолчанию.")
+def select_datasets(paths: Iterable[Path]) -> list[DatasetConfig]:
+    """Прочитать указанные TOML датасетов или все файлы штатного каталога."""
+    selected = tuple(dict.fromkeys(path.resolve() for path in paths))
+    if not selected:
+        selected = tuple(sorted(path.resolve() for path in (CONFIGS / "datasets").glob("*.toml")))
+    if not selected:
+        raise ValueError("Не найдены конфиги датасетов")
+    return [load_dataset(path) for path in selected]
+
+
+def run_cli(
+    description: str | None, run_dataset: Callable[..., object], *, models: Iterable[str] = (),
+    per_model: bool = False, cutoff: bool = False, min_rating: bool = False, input_arg: str | None = None,
+    partition: bool = False, ranking: bool = False, **defaults: Any,
+) -> int:
+    """Передать параметры этапу и вернуть код 1, если обработка датасета завершилась ошибкой."""
+    available_models = tuple(models)
+    parser = argparse.ArgumentParser(
+        description=description, argument_default=argparse.SUPPRESS, allow_abbrev=False,
+    )
+    parser.add_argument("configs", type=Path, nargs="*", default=[],
+                        help="TOML датасетов. Без аргументов используются все настроенные датасеты.")
+    if available_models:
+        parser.add_argument("--model", action="append", choices=available_models,
+                            help="Модель для запуска. Флаг можно повторить. По умолчанию запускаются все.")
     if cutoff:
         parser.add_argument("--validation-start", type=int, help="Начало validation в Unix-миллисекундах")
         parser.add_argument("--test-start", type=int, help="Начало test в Unix-миллисекундах")
         parser.add_argument("--timestamp", type=int, help="Совместимое имя для --test-start")
-    if orchestrator or model is not None:
+    if min_rating:
         parser.add_argument("--min-rating", type=float, help="Порог положительной оценки в обучающем корпусе")
     if input_arg is not None:
-        parser.add_argument(f"--{input_arg}", type=Path, help="Локальный входной файл для одного датасета")
-    args = parser.parse_intermixed_args()
+        parser.add_argument(f"--{input_arg}", dest="source", type=Path,
+                            help="Локальный входной файл для одного датасета")
+        defaults["publish"] = True
+    if partition:
+        parser.add_argument("--partition", choices=("validation", "test"),
+                            help="Оцениваемая часть разбиения (по умолчанию validation)")
+    if ranking:
+        parser.add_argument("--k", dest="ks", type=int, action="append", help="K для Recall@K, NDCG@K и Coverage@K")
+        parser.add_argument("--negative-samples", type=int, help="Сколько фоновых кандидатов брать на пользователя")
+        parser.add_argument("--seed", type=int, help="Начальное состояние генератора кандидатов")
+
+    options = vars(parser.parse_intermixed_args())
     try:
-        datasets, models = select_configs(args.configs, default_models=orchestrator, model=model)
+        datasets = select_datasets(options.pop("configs"))
     except (OSError, ValueError) as error:
         parser.error(str(error))
-
-    options = {}
-    if cutoff:
-        options.update(validation_start=args.validation_start, test_start=args.test_start, timestamp=args.timestamp)
-    if orchestrator or model is not None:
-        options["min_rating"] = args.min_rating
-    if orchestrator:
-        options["models"] = models
-    if input_arg is not None:
-        local_input = getattr(args, input_arg)
-        if local_input is not None and len(datasets) != 1:
+    selected = tuple(dict.fromkeys(options.pop("model", available_models)))
+    if "source" in options:
+        if len(datasets) != 1:
             parser.error(f"--{input_arg} требует ровно один TOML датасета")
-        options.update(source=local_input, publish=True)
+        if available_models and len(selected) != 1:
+            parser.error(f"--{input_arg} требует одну модель через --model")
 
-    if model is not None and not any(config.name == model for config in models):
-        print(f"{model}: пропуск по фильтру моделей", file=sys.stderr)
-        return 0
+    if per_model:
+        runs = [{"model": name} for name in selected]
+    else:
+        runs = [{"models": selected}] if available_models else [{}]
+    options = defaults | options
     failed = False
     for dataset in datasets:
         try:
-            run_dataset(dataset=dataset, **options)
+            for selection in runs:
+                run_dataset(dataset=dataset, **options, **selection)
         except Exception as error:
             failed = True
             print(f"{dataset.name}: {error}", file=sys.stderr, flush=True)

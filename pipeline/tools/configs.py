@@ -2,17 +2,14 @@
 
 import os
 import tomllib
-from contextlib import ExitStack, contextmanager
+from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-
-from .files import locked_directory
-
+from typing import Any
 
 CONFIGS = Path(__file__).resolve().parents[2] / "configs"
-MODELS = ("als", "item_knn", "popularity")
 EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 
@@ -20,80 +17,60 @@ EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 class DatasetConfig:
     path: Path
     root: Path
-    options: dict = field(repr=False)
+    options: dict[str, Any] = field(repr=False)
 
     @property
-    def name(self):
+    def name(self) -> str:
         return self.path.stem
 
-
-@dataclass(frozen=True)
-class ModelConfig:
-    path: Path
-    name: str
-    options: dict = field(repr=False)
-
-    def training_for(self, dataset):
-        common = table(self.options, "training", self.path)
-        datasets = table(self.options, "datasets", self.path)
-        overrides = table(table(datasets, dataset, self.path), "training", self.path)
-        return deepcopy({**common, **overrides})
+    def training_for(self, model: str) -> dict[str, Any]:
+        """Вернуть независимую копию параметров модели для этого датасета."""
+        training = table(self.options, "training", self.path)
+        return deepcopy(table(training, model, self.path))
 
 
-@contextmanager
-def config_locks(paths, *, exclusive=False):
-    """Брать блокировки каталогов в одном порядке, в том числе при замене файлов."""
-    with ExitStack() as stack:
-        for directory in sorted({path.parent for path in paths}):
-            stack.enter_context(locked_directory(directory, exclusive=exclusive))
-        yield
+DatasetRef = DatasetConfig | Path | str
 
 
-def read_toml(path):
+def read_toml(path: Path) -> dict[str, Any]:
     with path.open("rb") as stream:
         return tomllib.load(stream)
 
 
-def dataset_path(dataset):
+def dataset_path(dataset: DatasetRef) -> Path:
+    """Разрешить имя датасета, путь к TOML или ранее загруженный конфиг."""
+    if isinstance(dataset, DatasetConfig):
+        return dataset.path
     if isinstance(dataset, str) and not Path(dataset).suffix and os.sep not in dataset:
         return CONFIGS / "datasets" / f"{dataset}.toml"
     return Path(dataset).resolve()
 
 
-def model_path(model):
-    if isinstance(model, str) and model in MODELS:
-        return CONFIGS / "models" / f"{model}.toml"
-    return Path(model).resolve()
-
-
-def parse_dataset(path, options):
+def parse_dataset(path: Path, options: dict[str, Any]) -> DatasetConfig:
     if "reviews" not in options or not isinstance(options.get("root"), str):
         raise ValueError(f"{path}: укажите root и секцию reviews в TOML датасета")
     return DatasetConfig(path, (path.parent / options["root"]).resolve(), options)
 
 
-def parse_model(path, options):
-    name = options.get("model")
-    if name not in MODELS:
-        raise ValueError(f"{path}: model должен быть одним из {', '.join(MODELS)}")
-    return ModelConfig(path, name, options)
-
-
-def load_dataset(dataset):
+def load_dataset(dataset: DatasetRef) -> DatasetConfig:
     if isinstance(dataset, DatasetConfig):
         return dataset
     path = dataset_path(dataset)
     return parse_dataset(path, read_toml(path))
 
 
-def load_model(model):
-    if isinstance(model, ModelConfig):
-        return model
-    path = model_path(model)
-    return parse_model(path, read_toml(path))
+def dataset_for(dataset: DatasetRef | None, upstream: DatasetConfig | None = None) -> DatasetConfig:
+    """Унаследовать конфиг входа или загрузить явно указанный."""
+    if upstream is not None:
+        if dataset is not None and dataset_path(dataset) != upstream.path:
+            raise ValueError("Переданный датасет не совпадает с происхождением входа")
+        return upstream
+    if dataset is None:
+        raise ValueError("Укажите dataset с именем датасета или путём к TOML")
+    return load_dataset(dataset)
 
 
-def table(config, name, path=None):
+def table(config: Mapping[str, Any], name: str, path: Path | None = None) -> dict[str, Any]:
     value = config.get(name, {})
     if not isinstance(value, dict):
         prefix = f"{path}: " if path is not None else ""
@@ -101,7 +78,8 @@ def table(config, name, path=None):
     return value
 
 
-def cutoff_ms(config, name, override=None):
+def cutoff_ms(config: Mapping[str, Any], name: str, override: int | None = None) -> int:
+    """Разрешить временную границу в Unix-миллисекундах. Дата в TOML должна содержать часовой пояс."""
     value = override
     if value is None:
         value = table(config, "preparation").get(name)
@@ -116,7 +94,11 @@ def cutoff_ms(config, name, override=None):
     return value
 
 
-def split_boundaries(config, *, validation_start=None, test_start=None, timestamp=None):
+def split_boundaries(
+    config: Mapping[str, Any], *, validation_start: int | None = None, test_start: int | None = None,
+    timestamp: int | None = None,
+) -> tuple[int, int]:
+    """Вернуть границы validation и test по порядку. timestamp — прежнее имя начала test."""
     if timestamp is not None:
         timestamp = cutoff_ms({}, "timestamp", timestamp)
         if test_start is not None and cutoff_ms({}, "test_start", test_start) != timestamp:
@@ -129,14 +111,14 @@ def split_boundaries(config, *, validation_start=None, test_start=None, timestam
     return validation_start, test_start
 
 
-def cutoff_toml(timestamp):
+def cutoff_toml(timestamp: int) -> datetime | int:
     try:
         return EPOCH + timedelta(milliseconds=timestamp)
     except OverflowError:
         return timestamp
 
 
-def rating_threshold(config, min_rating=None):
+def rating_threshold(config: Mapping[str, Any], min_rating: int | float | None = None) -> int | float:
     if min_rating is None:
         min_rating = table(config, "preparation").get("min_rating")
         if min_rating is None:

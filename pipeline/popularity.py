@@ -1,19 +1,23 @@
 """Посчитать популярность товаров по положительным парам обучающего корпуса."""
 
 import sys
+from collections.abc import Mapping
 from functools import partial
 from pathlib import Path
+from typing import Any
 
 if not __package__:  # python pipeline/popularity.py
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import polars as pl
+from numpy.typing import NDArray
 
+from pipeline.tools.artifacts import _Progress
 from pipeline.tools.cli import run_cli
-from pipeline.tools.model_inputs import build_model
+from pipeline.tools.model_inputs import Scorer, build_model
 
 
-def write_popularity(pairs, axes, output):
+def write_popularity(pairs: pl.LazyFrame, axes: Mapping[str, pl.LazyFrame], output: Path) -> None:
     counts = pairs.group_by("item_id").agg(pl.len().alias("popularity"))
     (
         axes["item"].join(counts, on="item_id", how="left", maintain_order="left")
@@ -22,9 +26,24 @@ def write_popularity(pairs, axes, output):
     )
 
 
+DEFAULTS = {}
 OUTPUT = "popularity.parquet"
 prepare = partial(build_model, model="popularity", output=OUTPUT, writer=write_popularity)
 
 
+def fit(path: Path, params: Mapping[str, Any], report: _Progress) -> dict[str, NDArray[Any]]:
+    """Прочитать подготовленные счётчики в порядке индексов обучающего каталога."""
+    report("чтение счётчиков Popularity")
+    return {"popularity": pl.read_parquet(path, columns=["popularity"])["popularity"].to_numpy()}
+
+
+def scorer(arrays: Mapping[str, NDArray[Any]], shape: tuple[int, int]) -> Scorer:
+    """Оценивать кандидатов по числу пользователей с положительным сигналом."""
+    popularity = arrays["popularity"]
+    if popularity.shape != (shape[1],):
+        raise ValueError("Размер сохранённых счётчиков не совпадает с каталогом")
+    return lambda user, history, candidates: popularity[candidates]
+
+
 if __name__ == "__main__":
-    raise SystemExit(run_cli(__doc__, prepare, model="popularity", input_arg="train"))
+    raise SystemExit(run_cli(__doc__, prepare, min_rating=True, input_arg="train", partition=True))
