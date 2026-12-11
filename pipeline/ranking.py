@@ -1,145 +1,180 @@
-"""Подготовить кандидатов и посчитать метрики ранжирования."""
+"""Подготовить данные фолда и посчитать метрики по всему обучающему каталогу."""
 
-from collections.abc import Iterable, Sequence
-from pathlib import Path
+import os
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 import polars as pl
+from numpy.typing import NDArray
+from scipy.sparse import csr_matrix
+from threadpoolctl import threadpool_limits
 from tqdm import tqdm
 
 from pipeline.tools.artifacts import _Progress
-from pipeline.tools.model_inputs import ItemIndices, Scorer, axis
 
 
+ItemIndices = NDArray[np.integer[Any]]
 METRIC_NAMES = ("Recall", "NDCG", "Coverage")
+Ranker = Callable[[ItemIndices, csr_matrix, csr_matrix, int], list[ItemIndices]]
+
+
+@dataclass(frozen=True)
+class RankingData:
+    shape: tuple[int, int]
+    users: ItemIndices
+    seen: csr_matrix
+    positive: csr_matrix
+    relevant: csr_matrix
+    positive_pairs: int
+    user_ids: pl.Series | None = None
+
+
+class RankedBatch(list):
+    """Топы и признак равенства всех доступных оценок до выбора по индексу."""
+
+    def __init__(self):
+        super().__init__()
+        self.index_only = []
+
+    def add(self, top, tied):
+        self.append(top)
+        self.index_only.append(bool(len(top) and tied))
 
 
 def evaluation_data(
-    train_paths: list[Path], holdout_path: Path, threshold: int | float,
-) -> tuple[tuple[int, int], pl.DataFrame, pl.DataFrame, int]:
-    """Подготовить историю и релевантные пары с индексами обучающего каталога.
-
-    Релевантны товары из отложенной части с оценкой от threshold, которых ещё нет в истории
-    пользователя. У пользователя должна быть положительная обучающая история.
-    Вернуть размеры (число пользователей, число товаров), историю, релевантные пары
-    и число уникальных положительных пар в отложенной части до этих фильтров.
-    """
-    train = pl.scan_parquet(train_paths)
-    users = axis(train, "user").collect(engine="streaming")
-    items = axis(train, "item").collect(engine="streaming")
-    positives = (
-        pl.scan_parquet(holdout_path)
-        .filter(pl.col("rating") >= threshold)
-        .select("user_id", "item_id")
-        .unique()
-        .collect(engine="streaming")
-    )
-    known_pairs = (positives.join(users, on="user_id").join(items, on="item_id")
-                   .select("user_id", "user_idx", "item_idx"))
-    known_users = known_pairs.select("user_id", "user_idx").unique()
+    train: pl.LazyFrame, holdout: pl.DataFrame, threshold: int | float, axes: Mapping[str, pl.DataFrame],
+) -> RankingData:
+    """Привязать всех пользователей фолда к словарям обучающего корпуса."""
+    fold = holdout.select("user_id", "item_id", "rating")
+    items, users = axes["item"], axes["user"]
+    cohort = (fold.select("user_id").unique().sort("user_id").with_row_index("row")
+              .join(users, on="user_id", how="left", maintain_order="left"))
     history = (
-        train.join(known_users.lazy(), on="user_id")
-        .join(items.lazy(), on="item_id")
-        .group_by("user_idx", "item_idx")
-        .agg((pl.col("rating").max() >= threshold).alias("positive"))
-        .sort("user_idx", "item_idx")
+        train.join(cohort.lazy().select("user_id", "row"), on="user_id")
+        .join(items.lazy(), on="item_id").group_by("row", "item_idx")
+        .agg(pl.col("rating").max())
         .collect(engine="streaming")
     )
-    warm_users = history.filter("positive").select("user_idx").unique()
-    relevant = (
-        known_pairs.select("user_idx", "item_idx")
-        .join(warm_users, on="user_idx", how="semi")
-        .join(history.select("user_idx", "item_idx"), on=("user_idx", "item_idx"), how="anti")
-        .sort("user_idx", "item_idx")
-    )
-    return (users.height, items.height), history, relevant, positives.height
+    positives = fold.filter(pl.col("rating") >= threshold).select("user_id", "item_id").unique()
+    relevant = (positives.join(cohort.select("user_id", "row"), on="user_id").join(items, on="item_id")
+                .join(history.select("row", "item_idx"), on=("row", "item_idx"), how="anti"))
+
+    def matrix(pairs: pl.DataFrame) -> csr_matrix:
+        return csr_matrix((np.ones(pairs.height, dtype=np.float32), (pairs["row"], pairs["item_idx"])),
+                          shape=(cohort.height, items.height))
+
+    return RankingData((users.height, items.height), cohort["user_idx"].cast(pl.Int64).fill_null(-1).to_numpy(),
+                       matrix(history), matrix(history.filter(pl.col("rating") >= threshold)), matrix(relevant),
+                       positives.height, cohort["user_id"].cast(pl.String))
 
 
-def sample_candidates(
-    rng: np.random.Generator, n_items: int, seen: ItemIndices, relevant: ItemIndices, size: int,
-) -> ItemIndices:
-    """Собрать отсортированный список кандидатов одного пользователя.
+def row_items(matrix: csr_matrix, row: int) -> ItemIndices:
+    start, end = matrix.indptr[row:row + 2]
+    return matrix.indices[start:end]
 
-    Добавить к релевантным товарам до size фоновых товаров, выбранных равномерно без повторов.
-    Фоновые товары выбираются вне истории и релевантных пар.
-    """
-    excluded = np.union1d(seen, relevant)
-    available = n_items - excluded.size
-    positions = rng.choice(available, size=min(size, available), replace=False)
-    # Вернуть пропущенные индексы, чтобы позиции выборки стали индексами каталога.
-    excluded_positions = excluded - np.arange(excluded.size)
-    background = positions + np.searchsorted(excluded_positions, positions, side="right")
-    return np.sort(np.concatenate((relevant, background)))
+
+def unseen_prefix(size: int, excluded: ItemIndices, k: int) -> ItemIndices:
+    """Вернуть первые k индексов каталога вне отсортированного множества excluded."""
+    positions = np.arange(min(k, size - len(excluded)))
+    return positions + np.searchsorted(excluded - np.arange(len(excluded)), positions, side="right")
+
+
+def dense_top(scores: np.ndarray, seen: ItemIndices, k: int) -> ItemIndices:
+    """Найти точный топ-K, разрешая ничьи по возрастанию индекса товара."""
+    if not np.isfinite(scores).all():
+        raise ValueError("Модель вернула NaN или бесконечные оценки")
+    k = min(k, len(scores) - len(seen))
+    if k == 0:
+        return np.empty(0, dtype=np.intp)
+    scores[seen] = -np.inf
+    boundary = np.partition(scores, len(scores) - k)[-k]
+    better = np.flatnonzero(scores > boundary)
+    ties = np.flatnonzero(scores == boundary)[:k - len(better)]
+    top = np.concatenate((better, ties))
+    return top[np.lexsort((top, -scores[top]))]
 
 
 def ranking_metrics(
-    score: Scorer, shape: tuple[int, int], history: pl.DataFrame, relevant: pl.DataFrame,
-    ks: Sequence[int], negative_samples: int, seed: int, *, report: _Progress,
+    rank: Ranker, data: RankingData, ks: Sequence[int], *, report: _Progress, details: dict | None = None,
 ) -> tuple[int, dict[str, float | None]]:
-    """Ранжировать кандидатов и вернуть число пользователей и метрики при каждом K.
-
-    history и relevant должны быть отсортированы по user_idx. negative_samples задаёт
-    максимум фоновых товаров на пользователя, seed фиксирует выборку.
-    Coverage@K делится на размер обучающего каталога. При пустой выборке метрики равны None.
-    """
-    rng = np.random.default_rng(seed)
-    users, starts = np.unique(relevant["user_idx"].to_numpy(), return_index=True)
-    user_count = int(users.size)
+    """Усреднить Recall и NDCG по всем пользователям фолда и посчитать покрытие каталога."""
+    user_count = len(data.users)
     if not user_count:
         report("ранжирование — 0/0 пользователей")
-        return 0, {f"{name}@{k}": None for name in METRIC_NAMES for k in ks}
 
-    relevant_offsets = np.append(starts, relevant.height)
-    history_users = history["user_idx"].to_numpy()
-    left = np.searchsorted(history_users, users, side="left")
-    right = np.searchsorted(history_users, users, side="right")
-    seen_items = history["item_idx"].to_numpy()
-    positive_history = history["positive"].to_numpy()
-    relevant_items = relevant["item_idx"].to_numpy()
-
-    cutoffs = np.asarray(ks, dtype=np.int64)
-    catalog_size = shape[1]
+    catalog_size = data.shape[1]
     max_rank = min(max(ks), catalog_size)
+    cutoffs = np.minimum(ks, max_rank)
     ranks = np.arange(1, max_rank + 1)
     discounts = 1.0 / np.log2(ranks + 1)
-    best_rank_by_item = np.full(catalog_size, max_rank + 1)
     ideal_dcg = np.concatenate(([0.0], np.cumsum(discounts)))
-    recall, ndcg = np.zeros(len(ks)), np.zeros(len(ks))
+    recall = np.zeros((user_count, len(ks)))
+    ndcg = np.zeros_like(recall)
+    index_only = np.zeros(user_count, dtype=bool)
+    top_items = np.full((user_count, max_rank), -1, dtype=np.int32)
 
-    progress = tqdm(users, desc=f"{report.label}: ранжирование", unit="польз.", disable=not report.enabled)
-    for row, user in enumerate(progress):
-        truth = relevant_items[relevant_offsets[row]:relevant_offsets[row + 1]]
-        window = slice(left[row], right[row])
-        seen = seen_items[window]
-        candidates = sample_candidates(rng, catalog_size, seen, truth, negative_samples)
-        positive_items = seen[positive_history[window]]
-        scores = score(user, positive_items, candidates).astype(np.float64, copy=False)
-        if not np.isfinite(scores).all():
-            raise ValueError("Модель вернула NaN или бесконечные оценки")
-        # При равных оценках сначала идут товары с меньшим индексом.
-        top = candidates[np.lexsort((candidates, -scores))[:max_rank]]
-        best_rank_by_item[top] = np.minimum(best_rank_by_item[top], ranks[:top.size])
+    # Ограничить размер плотной матрицы скоринга ALS на поток примерно 16 МиБ.
+    batch = max(1, min(256, (16 << 20) // (4 * max(1, catalog_size))))
+    workers = max(1, min(8, len(os.sched_getaffinity(0)), (user_count + batch - 1) // batch))
 
-        hits = np.isin(top, truth)
-        last_rank_indices = np.minimum(cutoffs, top.size) - 1
-        recall += hits.cumsum()[last_rank_indices] / truth.size
-        dcg = (hits * discounts[:top.size]).cumsum()[last_rank_indices]
-        ndcg += dcg / ideal_dcg[np.minimum(cutoffs, truth.size)]
+    def recommend(start: int) -> list[ItemIndices]:
+        part = slice(start, start + batch)
+        return rank(data.users[part], data.seen[part], data.positive[part], max_rank)
 
-    metrics = {}
-    for name, totals in (("Recall", recall), ("NDCG", ndcg)):
-        metrics.update({f"{name}@{k}": float(total / user_count) for k, total in zip(ks, totals)})
-    for k in ks:
-        covered = np.count_nonzero(best_rank_by_item <= min(k, max_rank))
-        metrics[f"Coverage@{k}"] = covered / catalog_size
-    return user_count, metrics
+    with (threadpool_limits(limits=1, user_api="blas"), ThreadPoolExecutor(workers) as pool,
+          tqdm(total=user_count, desc=f"{report.label}: ранжирование", unit="польз.",
+               disable=not report.enabled) as progress):
+        for start, tops in zip(range(0, user_count, batch), pool.map(recommend, range(0, user_count, batch))):
+            if isinstance(tops, RankedBatch):
+                index_only[start:start + len(tops)] = tops.index_only
+            for row, top in enumerate(tops, start):
+                top_items[row, :len(top)] = top
+                truth = row_items(data.relevant, row)
+                if len(top) and len(truth):
+                    hits = np.isin(top, truth, assume_unique=True)
+                    last = np.minimum(cutoffs, len(top)) - 1
+                    recall[row] = hits.cumsum()[last] / len(truth)
+                    ndcg[row] = (hits * discounts[:len(top)]).cumsum()[last] / ideal_dcg[np.minimum(cutoffs, len(truth))]
+            progress.update(len(tops))
+
+    warm = np.diff(data.positive.indptr) > 0
+    targets = np.diff(data.relevant.indptr)
+    eligible = targets > 0
+    columns = {f"{name}@{k}": values[:, i] for name, values in (("Recall", recall), ("NDCG", ndcg))
+               for i, k in enumerate(ks)}
+
+    def summary(mask):
+        count = int(mask.sum())
+        metrics = {key: float(values[mask].mean()) if count else None for key, values in columns.items()}
+        hits = {}
+        for i, k in enumerate(ks):
+            items = top_items[mask, :cutoffs[i]]
+            coverage = len(np.unique(items[items >= 0])) / catalog_size if catalog_size else 0.0
+            metrics[f"Coverage@{k}"] = coverage if count else None
+            hits[str(k)] = int(np.count_nonzero(recall[mask, i]))
+        return {"users": count, "users_with_hit": hits, "metrics": metrics,
+                "index_only_share": float(index_only[mask].mean()) if count else None}
+
+    overall = summary(np.ones(user_count, dtype=bool))
+    if details is not None:
+        groups = {"all": overall, "warm": summary(warm), "cold": summary(~warm),
+                  "eligible": summary(eligible), "warm_eligible": summary(warm & eligible),
+                  "cold_eligible": summary(~warm & eligible), "no_target": summary(~eligible)}
+        table = pl.DataFrame({"user_id": data.user_ids, "warm": warm, "targets": targets,
+                              "index_only": index_only, **columns})
+        tops = pl.Series("top", top_items, dtype=pl.Array(pl.Int32, max_rank)).arr.to_list() if max_rank else (
+            pl.Series("top", [[] for _ in range(user_count)], dtype=pl.List(pl.Int32)))
+        details.update(groups=groups, table=table.with_columns(tops).with_columns(
+            pl.col("top").list.eval(pl.element().filter(pl.element() >= 0))))
+    return user_count, overall["metrics"]
 
 
-def ranking_options(ks: Iterable[int], negative_samples: int, seed: int) -> list[int]:
-    """Проверить параметры сэмплинга и вернуть отсортированные уникальные значения K."""
+def ranking_options(ks: Iterable[int]) -> list[int]:
+    """Проверить и отсортировать уникальные значения K."""
     ks = tuple(ks)
     if not ks or any(type(k) is not int or not 1 <= k <= np.iinfo(np.int64).max for k in ks):
         raise ValueError("Укажите положительные целые K")
-    if type(negative_samples) is not int or negative_samples <= 0 or type(seed) is not int or seed < 0:
-        raise ValueError("negative_samples должен быть положительным целым, seed — неотрицательным целым")
     return sorted(set(ks))

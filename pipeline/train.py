@@ -1,39 +1,42 @@
-"""Обучить выбранные модели по готовым входам и сохранить параметры в NPZ."""
+"""Подбор на validation, переобучение и сохранение итоговых весов."""
 
 import json
-import sys
-from importlib.metadata import version
+from dataclasses import dataclass, fields
 from pathlib import Path
 from time import perf_counter
 from typing import Any
 
-if not __package__:  # python pipeline/train.py
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-
 import numpy as np
 
-from pipeline import als, item_knn, popularity
-from pipeline.split import Partition, training_mode
-from pipeline.tools.artifacts import _Progress, checked_manifest, latest, materialize
-from pipeline.tools.cli import run_cli
-from pipeline.tools.configs import DatasetConfig, DatasetRef, load_dataset, rating_threshold
-from pipeline.tools.model_inputs import MODEL_INPUT_VERSION, ModelInput
+from pipeline.datasets import Dataset
+from pipeline.models import MODELS, ModelInterface
+from pipeline.ranking import ranking_metrics
+from pipeline.split import protocol
+from pipeline.tools.artifacts import _Progress
+from pipeline.tools.model_inputs import Fold
 
 
-MODEL_STAGES = {"als": als, "item_knn": item_knn, "popularity": popularity}
-MODEL_FILE = "model.npz"
-TRAIN_VERSION = 1
+@dataclass(frozen=True)
+class TrainedModel:
+    model: ModelInterface
+    metadata: dict
+
+    def save(self, folder: Path) -> None:
+        if self.metadata["partition"] != "test":
+            raise ValueError("Можно сохранить только модель, обученную на train + validation")
+        path = folder / f"{self.model.NAME}.npz"
+        np.savez(path, metadata=json.dumps(self.metadata), **self.model.state_dict())
 
 
-def training_params(model: str, dataset: DatasetConfig, overrides: dict[str, Any]) -> dict[str, Any]:
+def training_params(model: str, dataset: Dataset, overrides: dict[str, Any]) -> dict[str, Any]:
     """Собрать и проверить параметры обучения выбранной модели.
 
     Настройки датасета переопределяют встроенные значения, overrides имеет приоритет.
     """
-    if model not in MODEL_STAGES:
-        raise ValueError(f"Неизвестная модель {model!r}. Доступны: {', '.join(MODEL_STAGES)}")
-    defaults = MODEL_STAGES[model].DEFAULTS
-    params = defaults | dataset.training_for(model) | overrides
+    if model not in MODELS:
+        raise ValueError(f"Неизвестная модель {model!r}. Доступны: {', '.join(MODELS)}")
+    defaults = {param.name: param.default for param in fields(MODELS[model]) if param.init}
+    params = defaults | dataset.training.get(model, {}) | overrides
     unknown = params.keys() - defaults.keys()
     if unknown:
         raise ValueError(f"{model}: неизвестные параметры обучения: {', '.join(sorted(unknown))}")
@@ -52,65 +55,62 @@ def training_params(model: str, dataset: DatasetConfig, overrides: dict[str, Any
     return params
 
 
-def train(
-    source: ModelInput | Path | str | None = None, *, dataset: DatasetRef, model: str,
-    partition: Partition = "validation", publish: bool = False, progress: bool = False, **overrides: Any,
-) -> Path:
-    """Обучить модель на подготовленном входе и вернуть путь к model.npz.
+def select_params(name: str, fold: Fold, *, progress: bool = False) -> dict:
+    """Проверить базовую конфигурацию первой. При ничьей или пустой validation оставить первую."""
+    if fold.partition != "validation":
+        raise ValueError("Подбор параметров допускается только на validation")
+    dataset = fold.dataset
+    baseline = training_params(name, dataset, {})
+    cls = MODELS[name]
+    candidates = dataset.tuning.get(name, cls.TUNING)
+    if not isinstance(candidates, (list, tuple)) or any(not isinstance(entry, dict) for entry in candidates):
+        raise ValueError(f"{dataset.name}: tuning[{name!r}] должен быть последовательностью словарей")
+    variants = [baseline]
+    for candidate in candidates:
+        params = training_params(name, dataset, candidate)
+        if params not in variants:
+            variants.append(params)
 
-    source принимает ModelInput или путь к его файлу. При source=None используется
-    опубликованный вход для выбранного режима. NPZ содержит параметры модели, рецепт
-    обучения и его длительность. publish обновляет ссылку на комплект модели.
-    """
-    dataset = load_dataset(dataset)
-    mode = training_mode(partition)
-    params = training_params(model, dataset, overrides)
-    stage = MODEL_STAGES[model]
-    input_name = stage.OUTPUT
-    if source is None:
-        source = latest(dataset.root / "model_inputs" / model / mode, dataset.name) / input_name
-    input_path = (source.data if isinstance(source, ModelInput) else Path(source)).resolve()
-
-    manifest = checked_manifest(input_path.parent, (input_name, "users.parquet", "items.parquet"))
-    prepared_recipe = manifest.get("recipe")
-    if (
-        input_path.name != input_name
-        or not isinstance(prepared_recipe, dict)
-        or prepared_recipe.get("mode") != mode
-        or prepared_recipe.get("pair_rules") != MODEL_INPUT_VERSION
-        or not isinstance(prepared_recipe.get("inputs"), dict)
-    ):
-        raise ValueError(f"{input_path}: нужен проверенный комплект входов {model}/{mode}. "
-                         f"Сначала запустите pipeline.{model}.")
-    input_record = manifest["files"][input_name]
-    recipe = {
-        "version": TRAIN_VERSION,
-        "model": model,
-        "dataset": dataset.name,
-        "mode": mode,
-        "training": params,
-        "data": {"sha256": input_record["sha256"]},
-        "inputs": prepared_recipe["inputs"],
-        "min_rating": rating_threshold({}, prepared_recipe.get("min_rating")),
-        "numpy": np.__version__,
-    }
-    if model != "popularity":
-        recipe.update(implicit=version("implicit"), scipy=version("scipy"))
-
-    def build(work: Path, report: _Progress) -> None:
-        """Запустить fit и записать параметры, рецепт и длительность обучения в model.npz."""
-        started = perf_counter()
-        arrays = stage.fit(input_path, params, report)
-        metadata = recipe | {"training_seconds": perf_counter() - started}
-        report(f"запись {MODEL_FILE}")
-        np.savez(work / MODEL_FILE, metadata=json.dumps(metadata), **arrays)
-
-    return materialize(
-        dataset.root / "trained" / model / mode, dataset.name, recipe, (MODEL_FILE,), build,
-        {input_path: input_record["local"]}, publish=publish, label=f"trained/{model}/{mode}", progress=progress,
-    ) / MODEL_FILE
+    report = _Progress(f"{dataset.name}/{name}/validation", progress)
+    values = cls.prepare(fold)
+    best, best_score = baseline, -1
+    for params in variants:
+        model = cls(**params).fit(values, report)
+        _, metrics = ranking_metrics(model.rank, fold.ranking, (10,), report=report)
+        score = metrics["NDCG@10"]
+        report(f"{params} NDCG@10={score}")
+        if score is not None and score > best_score:
+            best, best_score = params, score
+        del model
+    return best
 
 
-if __name__ == "__main__":
-    raise SystemExit(run_cli(__doc__, train, models=MODEL_STAGES, per_model=True, input_arg="input",
-                             partition=True, progress=True))
+def train(name: str, fold: Fold, *, progress: bool = False, **overrides: Any) -> TrainedModel:
+    """Обучить модель в памяти. Веса записывает только общий запуск после оценки."""
+    params = training_params(name, fold.dataset, overrides)
+    cls = MODELS[name]
+    report = _Progress(f"{fold.dataset.name}/{name}/{fold.partition}", progress)
+    values = cls.prepare(fold)
+    started = perf_counter()
+    model = cls(**params).fit(values, report)
+    return TrainedModel(model, {
+        **protocol(fold.dataset), "model": name, "partition": fold.partition,
+        "training": params, "training_seconds": perf_counter() - started,
+        "shape": list(fold.ranking.shape),
+    })
+
+
+def read_model(path: Path | str, dataset: Dataset) -> TrainedModel:
+    """Загрузить финальную модель и проверить, что её можно применить к данному разбиению."""
+    with np.load(path, allow_pickle=False) as saved:
+        meta = json.loads(saved["metadata"].item())
+        name = meta.get("model")
+        if name not in MODELS:
+            raise ValueError(f"Неизвестная модель {name!r}")
+        if meta.get("partition") != "test" or any(meta.get(k) != v for k, v in protocol(dataset).items()):
+            raise ValueError("Модель не соответствует итоговому разбиению")
+        model = MODELS[name](**meta["training"])
+        model.load_state_dict(saved)
+        if not model.matches_shape(*meta["shape"]):
+            raise ValueError("Размер сохранённой модели не соответствует каталогу")
+    return TrainedModel(model, meta)

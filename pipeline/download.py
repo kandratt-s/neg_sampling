@@ -1,39 +1,24 @@
-"""Проверка и загрузка файлов датасета: python -m pipeline.download [конфиги TOML]."""
+"""Проверка и загрузка файлов датасета."""
+
 import json
 import re
 import shutil
 import sys
 import time
-from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
 from http.client import HTTPException
 from pathlib import Path
-from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
-if not __package__:  # python pipeline/download.py
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-
-from pipeline.tools.cli import run_cli
-from pipeline.tools.configs import DatasetConfig, DatasetRef, load_dataset
-from pipeline.tools.files import FileSignature, file_signature, locked, read_json, sha256, write_json
+from pipeline.datasets import DatasetRef, SourceFile, get_dataset
+from pipeline.tools.files import file_signature, locked, sha256
 
 
 CHUNK_SIZE = 64 * 1024**2
 RETRIES = 12
 WORKERS = 8
-JOURNAL_VERSION = 1
-
-
-@dataclass(frozen=True)
-class Downloaded:
-    dataset: DatasetConfig
-    reviews: Path
-    meta: Path | None
-    review_signature: FileSignature = field(repr=False)
 
 
 class IncompleteDownload(Exception):
@@ -172,88 +157,35 @@ def raw_path(root: Path, configured: Path | str) -> Path:
     return path
 
 
-def verify_content(path: Path, size: int, digest: str) -> FileSignature | None:
-    """Сверить размер, SHA-256 и неизменность обычного файла при чтении.
-
-    При успешной проверке вернуть локальную подпись файла, иначе вернуть None.
-    """
-    signature = file_signature(path)
-    if (signature is not None and signature["size"] == size
-            and sha256(path) == digest and file_signature(path) == signature):
-        return signature
-    return None
-
-
-def migrate_legacy(root: Path) -> dict[str, Any]:
-    """Перенести из старого журнала только записи, совпадающие с локальным файлом."""
-    legacy = root / "raw/verified.jsonl"
-    require_plain_path(legacy)
-    try:
-        lines = legacy.read_text(encoding="utf-8").splitlines()
-    except (FileNotFoundError, UnicodeDecodeError):
-        return {}
-    files = {}
-    for line in lines:
+def verified(root: Path, path: Path, source: SourceFile) -> bool:
+    """Уже проверенный исходник из старого журнала не нужно перечитывать."""
+    local = file_signature(path)
+    if not local or local["size"] != source.size:
+        return False
+    journal = root / "raw/verified.json"
+    require_plain_path(journal)
+    if journal.exists():
         try:
-            old = json.loads(line)
-            relative, digest = old["path"], old["sha256"]
-            path = raw_path(root, relative)
-            signature = file_signature(path)
-            if (path.relative_to(root).as_posix() != relative or signature is None
-                    or not re.fullmatch(r"[0-9a-f]{64}", digest)
-                    or any(old.get(key) != value for key, value in signature.items())):
-                continue
+            index = json.loads(journal.read_text(encoding="utf-8"))
+            known = index["files"][source.path]
+            if index["version"] == 1 and known == {"size": source.size, "sha256": source.sha256, "local": local}:
+                return True
         except (ValueError, KeyError, TypeError):
-            continue
-        files[relative] = {
-            "size": signature["size"], "sha256": digest, "local": signature,
-        }
-    return files
+            pass
+    return sha256(path) == source.sha256 and file_signature(path) == local
 
 
-def journal_files(index: Path) -> dict[str, Any]:
-    """Вернуть записи журнала текущей версии или пустой словарь при несовместимом формате."""
-    require_plain_path(index)
-    data = read_json(index)
-    files = data.get("files")
-    return files if data.get("version") == JOURNAL_VERSION and isinstance(files, dict) else {}
-
-
-def write_journal(index: Path, files: dict[str, Any]) -> None:
-    """Атомарно записать журнал проверенных файлов с номером версии формата."""
-    write_json(index, {"version": JOURNAL_VERSION, "files": files})
-
-
-def _ensure_file(root: Path, source: Mapping[str, Any]) -> tuple[Path, FileSignature]:
-    """Получить путь и локальную подпись исходного файла из секции TOML.
-
-    Переиспользовать проверенный файл, пока совпадают запись журнала и локальная подпись.
-    При необходимости докачать временный файл, проверить SHA-256 и обновить журнал.
-    """
-    path = raw_path(root, source["path"])
-    size, digest = source["size"], source["sha256"]
+def ensure_file(root: Path, source: SourceFile) -> Path:
+    """Пропустить целый файл или докачать и проверить его перед заменой."""
+    path = raw_path(root, source.path)
+    size, digest = source.size, source.sha256
     if (type(size) is not int or size <= 0 or not isinstance(digest, str)
             or not re.fullmatch(r"[0-9a-f]{64}", digest)):
-        raise ValueError("Проверьте размер и SHA-256 в конфиге")
+        raise ValueError("Проверьте размер и SHA-256 в описании датасета")
     path.parent.mkdir(parents=True, exist_ok=True)
-    file_lock = path.with_suffix(".download.lock")
-    journal = root / "raw/verified.json"
-    journal_lock = journal.with_suffix(".lock")
-    for auxiliary in (file_lock, journal_lock, journal):
-        require_plain_path(auxiliary)
-
-    with locked(file_lock):
-        with locked(journal_lock):
-            if not journal.exists():
-                write_journal(journal, migrate_legacy(root))
-            relative = path.relative_to(root).as_posix()
-            known = journal_files(journal).get(relative)
-        local = file_signature(path)
-        if (local is not None and local["size"] == size
-                and known == {"size": size, "sha256": digest, "local": local}):
-            print(f"{path.name}: пропуск — локальный файл проверен", flush=True)
-            return path, local
-
+    with locked(path.parent):
+        if verified(root, path, source):
+            return path
         partial = path.with_suffix(f".{digest[:16]}.part")
         require_plain_path(partial)
         offset = partial.stat().st_size if partial.exists() else 0
@@ -262,46 +194,19 @@ def _ensure_file(root: Path, source: Mapping[str, Any]) -> tuple[Path, FileSigna
             offset = 0
         show_progress(path, offset, size)
         while True:
-            download_file(source["url"], partial, size)
-            signature = verify_content(partial, size, digest)
-            if signature is not None:
-                break
+            download_file(source.url, partial, size)
+            if partial.stat().st_size == size and sha256(partial) == digest:
+                partial.replace(path)
+                return path
             partial.unlink(missing_ok=True)
             if not offset:
-                raise ValueError(f"Размер или SHA-256 скачанного файла отличается от конфига: {path}")
-            print(f"{path.name}: неверный SHA-256, повтор с начала", file=sys.stderr, flush=True)
+                raise ValueError(f"Размер или SHA-256 скачанного файла отличается от описания датасета: {path}")
             offset = 0
-        partial.replace(path)
-        # Переименование меняет ctime. Остальные признаки файла должны совпасть.
-        published = file_signature(path)
-        if published is None or any(
-            published[key] != signature[key] for key in ("size", "mtime_ns", "device", "inode")
-        ):
-            raise RuntimeError(f"Файл изменился после проверки: {path}")
-        with locked(journal_lock):
-            files = journal_files(journal)
-            files[relative] = {"size": size, "sha256": digest, "local": published}
-            write_journal(journal, files)
-        print(f"{path.name}: готово — {path}", flush=True)
-        return path, published
 
 
-def ensure_file(root: Path, source: Mapping[str, Any]) -> Path:
-    """Вернуть путь к исходному файлу после проверки или скачивания."""
-    path, _ = _ensure_file(root, source)
-    return path
-
-
-def download(dataset: DatasetRef) -> Downloaded:
-    """Проверить или скачать отзывы и метаданные, если они заданы в конфиге.
-
-    Вернуть пути и подпись отзывов, по которой transform сверяет свой вход.
-    """
-    config = load_dataset(dataset)
-    reviews, signature = _ensure_file(config.root, config.options["reviews"])
-    meta = ensure_file(config.root, config.options["meta"]) if "meta" in config.options else None
-    return Downloaded(config, reviews, meta, signature)
-
-
-if __name__ == "__main__":
-    raise SystemExit(run_cli(__doc__, download))
+def download(dataset: DatasetRef) -> Path:
+    """Для обучения нужны только отзывы."""
+    config = get_dataset(dataset)
+    if config.reviews is None:
+        raise ValueError(f"{config.name}: укажите источник отзывов")
+    return ensure_file(config.root, config.reviews)
