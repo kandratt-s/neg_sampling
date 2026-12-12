@@ -4,12 +4,13 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from time import perf_counter
 
+import numpy as np
 import polars as pl
 
-from pipeline.ranking import ranking_metrics, ranking_options
-from pipeline.split import protocol
-from pipeline.tools.artifacts import _Progress
+from pipeline.metrics import ranking_metrics
+from pipeline.ranking import ranking_options
 from pipeline.tools.model_inputs import Fold
+from pipeline.tools.progress import Progress
 from pipeline.train import TrainedModel
 
 
@@ -26,19 +27,27 @@ def evaluate(
     source: TrainedModel, fold: Fold, *, ks: Iterable[int] = DEFAULT_KS, progress: bool = False,
 ) -> EvaluationReport:
     ks = ranking_options(ks)
-    settings = protocol(fold.dataset) | {"partition": fold.partition}
-    if any(source.metadata.get(k) != v for k, v in settings.items()):
-        raise ValueError("Разбиение, фильтр или порог не соответствует обученной модели")
+    source.check_fold(fold)
     data = fold.ranking
-    if not source.model.matches_shape(*data.shape) or list(data.shape) != source.metadata["shape"]:
-        raise ValueError("Размер обученной модели не совпадает с каталогом")
-    report = _Progress(f"{fold.dataset.name}/{source.model.NAME}/{fold.partition}", progress)
-    details = {}
+    report = Progress(f"{fold.dataset.name}/{source.model.NAME}/{fold.partition}", progress)
     started = perf_counter()
-    count, metrics = ranking_metrics(source.model.rank, data, ks, report=report, details=details)
+    scores = ranking_metrics(source.model.rank, data, ks, report=report)
+    warm = np.diff(data.positive.indptr) > 0
+    targets = np.diff(data.relevant.indptr)
+    groups = scores.groups(warm, targets)
+    users = scores.users(data.user_ids, warm, targets)
     return EvaluationReport({
-        **source.metadata, "k": ks, "metrics": metrics, "groups": details["groups"],
-        "ranking_seconds": perf_counter() - started, "users_evaluated": count,
+        **source.metadata, "k": ks, "metrics": groups["all"]["metrics"], "groups": groups,
+        "ranking_seconds": perf_counter() - started, "users_evaluated": users.height,
         "items_in_catalog": data.shape[1], "positive_pairs_in_holdout": data.positive_pairs,
         "eligible_positive_pairs": data.relevant.nnz,
-    }, details["table"])
+    }, users)
+
+
+def print_results(results: dict[str, dict[str, EvaluationReport]]) -> None:
+    for dataset, reports in results.items():
+        for name, report in reports.items():
+            data = report.data
+            print(f"{dataset} / {name} · test · {data['users_evaluated']} пользователей")
+            print(data["training"])
+            print(data["metrics"])

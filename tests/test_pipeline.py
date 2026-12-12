@@ -64,9 +64,7 @@ def replace_same_size(path: Path, data: bytes) -> None:
 
 class PipelineTest(unittest.TestCase):
     def setUp(self) -> None:
-        temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(temporary.cleanup)
-        self.base = Path(temporary.name)
+        self.base = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.root = self.base / "data"
         self.origin = self.base / "reviews.jsonl"
         self.origin.write_bytes(payload(TRAIN + TEST + INVALID))
@@ -77,10 +75,8 @@ class PipelineTest(unittest.TestCase):
         self.dataset = fixture_dataset("books", self.root, reviews=self.reviews, meta=self.metadata)
         self.raw = self.root / self.reviews.path
         self.journal = self.root / "raw/verified.json"
-        for redirect in (redirect_stdout, redirect_stderr):
-            stream = redirect(StringIO())
-            stream.__enter__()
-            self.addCleanup(stream.__exit__, None, None, None)
+        self.enterContext(redirect_stdout(StringIO()))
+        self.enterContext(redirect_stderr(StringIO()))
 
     def test_no_sidecars_or_download_for_existing_reviews(self):
         self.raw.parent.mkdir(parents=True)
@@ -138,6 +134,26 @@ class PipelineTest(unittest.TestCase):
             download.ensure_file(self.root, self.reviews)
         self.assertEqual(offsets, [0, 50])
         self.assertEqual(self.raw.read_bytes(), body)
+
+    def test_server_ignores_range_and_sends_whole_file(self):
+        body = self.origin.read_bytes()
+        partial = self.base / "reviews.part"
+        partial.write_bytes(body[:50])
+        response = BytesIO(body)
+        response.status = 200
+        with patch.object(download, "urlopen", return_value=response) as request:
+            download.download_file(self.reviews.url, partial, len(body))
+        request.assert_called_once()
+        self.assertEqual(partial.read_bytes(), body)
+
+    def test_wrong_range_is_never_written(self):
+        response = BytesIO(self.origin.read_bytes())
+        response.status = 206
+        response.headers = {"Content-Range": "bytes 5-9/10"}
+        with (patch.object(download, "urlopen", return_value=response),
+              patch.object(download, "RETRIES", 1), self.assertRaises(RuntimeError)):
+            download.ensure_file(self.root, self.reviews)
+        self.assertEqual(list(self.raw.parent.iterdir()), [])
 
     def test_parallel_ranges_keep_existing_prefix(self) -> None:
         self.raw.parent.mkdir(parents=True)
@@ -207,7 +223,7 @@ class PipelineTest(unittest.TestCase):
         with (patch.object(pl, "scan_parquet", side_effect=AssertionError),
               patch.object(np, "load", side_effect=AssertionError),
               patch.object(download, "urlopen", side_effect=AssertionError),
-              patch.object(transform, "transform", wraps=transform.transform) as convert):
+              patch.object(main, "transform", wraps=transform.transform) as convert):
             result = main.run_pipeline(self.dataset, ["popularity", "popularity"])
         convert.assert_called_once()
         self.assertEqual(list(result["books"]), ["popularity"])
@@ -219,7 +235,7 @@ class PipelineTest(unittest.TestCase):
         datasets = (self.dataset, other)
         main.run_pipeline(datasets, ["popularity"])
         before = {p: p.stat().st_ino for d in datasets for p in d.folder.iterdir()}
-        with (patch.object(evaluate, "evaluate", side_effect=[None, RuntimeError("сбой")]),
+        with (patch.object(main, "evaluate", side_effect=[None, RuntimeError("сбой")]),
               self.assertRaisesRegex(RuntimeError, "сбой")):
             main.run_pipeline(datasets, ["popularity"])
         self.assertEqual({p: p.stat().st_ino for d in datasets for p in d.folder.iterdir()}, before)
@@ -230,8 +246,24 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(extra.read_text(), "личный файл")
         self.assertEqual({p: p.stat().st_ino for p in before}, before)
 
+    def test_rollback_if_second_dataset_cannot_be_published(self):
+        other = replace(self.dataset, name="other", root=self.base / "other")
+        datasets = (self.dataset, other)
+        main.run_pipeline(datasets, ["popularity"])
+        before = {p: p.stat().st_ino for d in datasets for p in d.folder.iterdir()}
+        rename = Path.rename
+
+        def fail_second(path, target):
+            if path.name == "new" and target == other.folder:
+                raise OSError("сбой публикации")
+            return rename(path, target)
+
+        with patch.object(Path, "rename", fail_second), self.assertRaisesRegex(OSError, "сбой публикации"):
+            main.run_pipeline(datasets, ["item_knn"])
+        self.assertEqual({p: p.stat().st_ino for d in datasets for p in d.folder.iterdir()}, before)
+
     def test_invalid_settings_before_download(self):
-        with patch.object(download, "download", side_effect=AssertionError):
+        with patch.object(main, "download", side_effect=AssertionError):
             for models in ((), ("unknown",)):
                 with self.assertRaises(ValueError):
                     main.run_pipeline(self.dataset, models)
@@ -247,6 +279,7 @@ class PipelineTest(unittest.TestCase):
             dataset = replace(self.dataset, validation_start=validation, test_start=test)
             results = main.run_pipeline(dataset)["books"]
             for report in results.values():
+                self.assertEqual(report.users.schema["top"], pl.List(pl.Int32))
                 if test < CUTOFF:
                     self.assertEqual(report.data["items_in_catalog"], 0)
                     self.assertEqual(report.data["metrics"]["Recall@10"], 0)
@@ -260,6 +293,7 @@ class PipelineTest(unittest.TestCase):
             validation, test = dataset.split_boundaries()
             self.assertEqual(test - validation, 14 * 86400 * 1000)
             self.assertEqual(dataset.core_n, 4)
+
 
 class LocalDatasetTest(unittest.TestCase):
     def test_prepares_real_reviews(self) -> None:
@@ -276,10 +310,25 @@ class LocalDatasetTest(unittest.TestCase):
                     raw = root / dataset.reviews.path
                     raw.parent.mkdir(parents=True)
                     raw.write_bytes(b"".join(lines))
-                    sample = replace(dataset, root=root, reviews=source_file(raw, dataset.reviews.path), meta=None)
-                    parts = split.split(transform.transform(raw), sample, sample.folder)
+                    # Образец заканчивается раньше полной категории. Сохраняем два окна по 14 суток.
+                    end = transform.transform(raw)["timestamp"].max()
+                    window = 14 * 86_400_000
+                    sample = replace(dataset, root=root, reviews=source_file(raw, dataset.reviews.path),
+                                     validation_start=end - 2 * window, test_start=end - window)
+                    reports = main.run_pipeline(sample)[name]
+                    parts = split.read_split(sample)
+                    self.assertGreater(parts.validation.height, 0)
+                    self.assertGreater(parts.test.height, 0)
                     fold = model_inputs.prepare_fold(parts, "validation")
                     self.check_output(sample.folder, fold, lines, sample)
+
+                    test = model_inputs.prepare_fold(parts, "test")
+                    for model, report in reports.items():
+                        fitted = train.read_model(sample.folder / f"{model}.npz", sample)
+                        restored = evaluate.evaluate(fitted, test)
+                        self.assertEqual(restored.data["users_evaluated"], parts.test["user_id"].n_unique())
+                        self.assertEqual(restored.data["metrics"], report.data["metrics"])
+                        self.assertTrue(restored.users.equals(report.users))
 
     def check_output(self, folder, fold, lines, dataset):
         validation_start, test_start = dataset.split_boundaries()

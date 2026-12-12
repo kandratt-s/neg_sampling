@@ -6,8 +6,8 @@ from typing import Self
 import numpy as np
 
 from pipeline.ranking import RankedBatch, row_items
-from pipeline.tools.artifacts import _Progress
 from pipeline.tools.model_inputs import Fold
+from pipeline.tools.progress import Progress
 
 from .base import ModelInterface
 
@@ -25,8 +25,12 @@ class Popularity(ModelInterface):
     def prepare(fold: Fold):
         return np.bincount(fold.pairs["item_idx"].to_numpy(), minlength=fold.ranking.shape[1]).astype(np.uint32)
 
-    def fit(self, counts: np.ndarray, report: _Progress | None = None) -> Self:
-        self.load_state_dict({"popularity": counts})
+    def _set_counts(self, counts: np.ndarray) -> None:
+        self.counts = counts
+        self.order = np.argsort(-counts.astype(np.int64), kind="stable")
+
+    def fit(self, counts: np.ndarray, report: Progress | None = None) -> Self:
+        self._set_counts(counts)
         return self
 
     def matches_shape(self, users: int, items: int) -> bool:
@@ -36,8 +40,7 @@ class Popularity(ModelInterface):
         return {"popularity": self.counts}
 
     def load_state_dict(self, state: dict[str, np.ndarray]) -> None:
-        self.counts = state["popularity"]
-        self.order = np.argsort(-self.counts.astype(np.int64), kind="stable")
+        self._set_counts(state["popularity"])
 
     def rank(self, users, seen, positive, k):
         tops = RankedBatch()

@@ -10,7 +10,6 @@ from pipeline.tools.model_inputs import Fold
 
 class ModelInterface(ABC):
     NAME: ClassVar[str]
-    TUNING: ClassVar = ()
 
     @staticmethod
     @abstractmethod

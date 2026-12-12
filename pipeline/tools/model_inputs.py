@@ -1,6 +1,6 @@
 """Общая подготовка корпуса, координат и пользователей одного окна в памяти."""
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -8,7 +8,7 @@ import polars as pl
 from scipy.sparse import csr_matrix
 
 from pipeline.datasets import Dataset
-from pipeline.ranking import RankingData, evaluation_data
+from pipeline.ranking import RankingData
 from pipeline.split import Partition, Split
 
 
@@ -50,20 +50,63 @@ def build_axes(train: pl.LazyFrame) -> dict[str, pl.DataFrame]:
     return axes
 
 
-def prepare_fold(source: Split, partition: Partition) -> Fold:
+def positive_pairs(events: pl.LazyFrame, axes: Mapping[str, pl.DataFrame], threshold: float) -> pl.DataFrame:
+    """Каждая положительная пара даёт ровно одну координату матрицы."""
+    return (
+        events.filter(pl.col("rating") >= threshold)
+        .select("user_id", "item_id").unique()
+        .join(axes["user"].lazy(), on="user_id")
+        .join(axes["item"].lazy(), on="item_id")
+        .select("user_idx", "item_idx").collect(engine="streaming")
+    )
+
+
+def evaluation_data(
+    train: pl.LazyFrame, holdout: pl.DataFrame, threshold: int | float, axes: Mapping[str, pl.DataFrame],
+) -> RankingData:
+    """Привязать всех пользователей фолда к словарям обучающего корпуса."""
+    items, users = axes["item"], axes["user"]
+    cohort = (
+        holdout.select("user_id").unique().sort("user_id").with_row_index("row")
+        .join(users, on="user_id", how="left", maintain_order="left")
+    )
+    rows = cohort.select("user_id", "row")
+    history = (
+        train.join(rows.lazy(), on="user_id")
+        .join(items.lazy(), on="item_id").group_by("row", "item_idx")
+        .agg(pl.col("rating").max())
+        .collect(engine="streaming")
+    )
+    positives = holdout.filter(pl.col("rating") >= threshold).select("user_id", "item_id").unique()
+    relevant = (
+        positives.join(rows, on="user_id").join(items, on="item_id")
+        .join(history.select("row", "item_idx"), on=("row", "item_idx"), how="anti")
+    )
+
+    def matrix(pairs: pl.DataFrame) -> csr_matrix:
+        return csr_matrix((np.ones(pairs.height, dtype=np.float32), (pairs["row"], pairs["item_idx"])),
+                          shape=(cohort.height, items.height))
+
+    return RankingData(
+        shape=(users.height, items.height),
+        users=cohort["user_idx"].cast(pl.Int64).fill_null(-1).to_numpy(),
+        seen=matrix(history),
+        positive=matrix(history.filter(pl.col("rating") >= threshold)),
+        relevant=matrix(relevant),
+        positive_pairs=positives.height,
+        user_ids=cohort["user_id"].cast(pl.String),
+    )
+
+
+def prepare_fold(source: Split, partition: Partition, *, progress: bool = False) -> Fold:
     """Фильтр по товарам для validation видит только train. Для test добавляется validation."""
-    if partition == "validation":
-        frames, holdout = [source.train], source.validation
-    elif partition == "test":
-        frames, holdout = [source.train, source.validation], source.test
-    else:
-        raise ValueError(f"Неизвестная часть оценки: {partition!r}")
+    frames, holdout = source.window(partition)
     dataset = source.dataset
+    if progress:
+        print(f"{dataset.name} · подготовка данных для {partition}", flush=True)
     threshold = dataset.rating_threshold()
     events = training_corpus(frames, dataset.core_n)
     axes = build_axes(events)
-    pairs = (events.filter(pl.col("rating") >= threshold).select("user_id", "item_id").unique()
-             .join(axes["user"].lazy(), on="user_id").join(axes["item"].lazy(), on="item_id")
-             .select("user_idx", "item_idx").collect(engine="streaming"))
+    pairs = positive_pairs(events, axes, threshold)
     ranking = evaluation_data(events, holdout, threshold, axes)
     return Fold(dataset, partition, axes, pairs, ranking)

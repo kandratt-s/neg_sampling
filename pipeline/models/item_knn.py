@@ -1,14 +1,14 @@
 """Ранжирование по графу соседей товаров."""
 
 from dataclasses import dataclass, field
-from typing import ClassVar, Self
+from typing import Self
 
 import numpy as np
 from scipy.sparse import csr_matrix
 
 from pipeline.ranking import RankedBatch, row_items, unseen_prefix
-from pipeline.tools.artifacts import _Progress
 from pipeline.tools.model_inputs import Fold
+from pipeline.tools.progress import Progress
 
 from .base import ModelInterface
 
@@ -22,40 +22,28 @@ class ItemKNN(ModelInterface):
     neighbors: int = 20
     num_threads: int = 4
     graph: csr_matrix = field(init=False, repr=False)
-    TUNING: ClassVar = ({"neighbors": 10}, {"neighbors": 40})
 
     @staticmethod
     def prepare(fold: Fold):
         return fold.matrix(transpose=True)
 
-    def fit(self, item_users: csr_matrix, report: _Progress | None = None) -> Self:
+    def fit(self, item_users: csr_matrix, report: Progress | None = None) -> Self:
         """Построить граф косинусных соседей без петель."""
         from implicit.nearest_neighbours import ItemItemRecommender, normalize
 
-        report = report or _Progress("Item-KNN")
+        report = report or Progress("Item-KNN")
         items = item_users.shape[0]
-        neighbors = self.neighbors
-        if item_users.nnz:
-            model = ItemItemRecommender(K=min(neighbors + 1, items), num_threads=self.num_threads)
-            report("нормализация матрицы для Item-KNN")
-            weighted = normalize(item_users).T.tocsr()
-            del item_users
-            report(f"поиск соседей Item-KNN — {items:,} товаров")
-            model.fit(weighted, show_progress=report.enabled)
-            del weighted
-            report("сборка графа соседей")
-            similarity = model.similarity
-            similarity.setdiag(0)
-            similarity.eliminate_zeros()
-            # При ничьей библиотека может не включить сам товар в K+1.
-            for row in np.flatnonzero(np.diff(similarity.indptr) > neighbors):
-                start, end = similarity.indptr[row:row + 2]
-                indices, scores = similarity.indices[start:end], similarity.data[start:end]
-                scores[np.lexsort((-indices, scores))[0]] = 0
-            similarity.eliminate_zeros()
-        else:
-            similarity = csr_matrix((items, items), dtype=np.float64)
-        self.graph = similarity
+        if not item_users.nnz:
+            self.graph = csr_matrix((items, items), dtype=np.float64)
+            return self
+
+        report("нормализация матрицы для Item-KNN")
+        weighted = normalize(item_users).T.tocsr()
+        report(f"поиск соседей Item-KNN — {items:,} товаров")
+        model = ItemItemRecommender(K=min(self.neighbors + 1, items), num_threads=self.num_threads)
+        model.fit(weighted, show_progress=report.enabled)
+        del weighted
+        self.graph = _remove_self_neighbors(model.similarity, self.neighbors)
         return self
 
     def matches_shape(self, users: int, items: int) -> bool:
@@ -85,3 +73,16 @@ class ItemKNN(ModelInterface):
                                       and np.all(values == values[0]))
             tops.add(top, tied)
         return tops
+
+
+def _remove_self_neighbors(graph: csr_matrix, limit: int) -> csr_matrix:
+    graph.setdiag(0)
+    graph.eliminate_zeros()
+    # При ничьей среди K+1 соседей может не оказаться самого товара.
+    for row in np.flatnonzero(np.diff(graph.indptr) > limit):
+        start, end = graph.indptr[row:row + 2]
+        indices, scores = graph.indices[start:end], graph.data[start:end]
+        weakest = np.lexsort((-indices, scores))[0]
+        scores[weakest] = 0
+    graph.eliminate_zeros()
+    return graph

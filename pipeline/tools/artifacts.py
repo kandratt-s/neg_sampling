@@ -1,57 +1,56 @@
 """Публикация комплектов Parquet и моделей после успешного расчёта."""
 
-import sys
 import tempfile
 from collections.abc import Iterator, Sequence
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
 from pathlib import Path
 
-from tqdm import tqdm
-
 from pipeline.datasets import Dataset
+from pipeline.models import MODELS
 from pipeline.split import PARTS
 from .files import locked
 
 
-@dataclass(frozen=True)
-class _Progress:
-    label: str
-    enabled: bool = False
-
-    def __call__(self, message: str) -> None:
-        if self.enabled:
-            tqdm.write(f"{self.label}: {message}", file=sys.stderr)
+OUTPUT_FILES = {f"{part}.parquet" for part in PARTS} | {f"{name}.npz" for name in MODELS}
 
 
-@contextmanager
-def outputs(datasets: Sequence[Dataset]) -> Iterator[dict[Path, Path]]:
-    """Подготовить результаты во временных папках. При ошибке вернуть предыдущие."""
-    from pipeline.models import MODELS
+def _check_destination(folder: Path) -> None:
+    """Разрешить замену только папки с результатами пайплайна."""
+    if folder.is_symlink() or (folder.exists() and not folder.is_dir()):
+        raise FileExistsError(f"Недопустимый путь к результатам: {folder}")
+    if folder.exists():
+        for path in folder.iterdir():
+            if path.name not in OUTPUT_FILES or path.is_symlink() or not path.is_file():
+                raise FileExistsError(f"Неизвестный файл в папке результатов: {path}")
 
-    targets = [dataset.folder for dataset in datasets]
-    if not targets:
-        raise ValueError("Выберите хотя бы один датасет")
-    with ExitStack() as stack:
-        staged = {}
-        for target in targets:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            work = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=target.parent)))
-            staged[target] = work / "new"
-        yield staged
 
-        allowed = {f"{part}.parquet" for part in PARTS} | {f"{name}.npz" for name in MODELS}
-        for parent in sorted({target.parent for target in targets}):
-            stack.enter_context(locked(parent))
+def _publish(staged: dict[Path, Path]) -> None:
+    """Проверить все папки до первого перемещения, откатить изменения при ошибке."""
+    with ExitStack() as locks:
+        for parent in sorted({target.parent for target in staged}):
+            locks.enter_context(locked(parent))
+        for target in staged:
+            _check_destination(target)
+
         with ExitStack() as rollback:
             for target, new in staged.items():
-                if target.is_symlink() or (target.exists() and any(
-                    f.name not in allowed or not f.is_file() or f.is_symlink() for f in target.iterdir()
-                )):
-                    raise FileExistsError(f"Неизвестные файлы в папке результатов: {target}")
                 if target.exists():
                     old = target.rename(new.with_name("old"))
                     rollback.callback(old.rename, target)
                 new.rename(target)
                 rollback.callback(target.rename, new)
             rollback.pop_all()
+
+
+@contextmanager
+def outputs(datasets: Sequence[Dataset]) -> Iterator[dict[Path, Path]]:
+    """Записывать результаты во временные папки до завершения всех расчётов."""
+    with ExitStack() as stack:
+        staged = {}
+        for dataset in datasets:
+            target = dataset.folder
+            target.parent.mkdir(parents=True, exist_ok=True)
+            work = stack.enter_context(tempfile.TemporaryDirectory(dir=target.parent))
+            staged[target] = Path(work) / "new"
+        yield staged
+        _publish(staged)

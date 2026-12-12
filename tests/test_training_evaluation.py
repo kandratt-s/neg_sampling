@@ -10,6 +10,7 @@ import polars as pl
 from scipy.sparse import csr_matrix
 
 from pipeline import evaluate, split, train
+from pipeline.metrics import ranking_metrics, user_metrics
 from pipeline.models import MODELS, ItemKNN, ModelInterface, Popularity
 from pipeline.ranking import RankingData, dense_top, row_items
 from pipeline.comparison import paired_interval
@@ -19,9 +20,7 @@ from test_pipeline import CUTOFF, SCHEMA, VALIDATION, fixture_dataset
 
 class TrainingEvaluationTest(unittest.TestCase):
     def setUp(self) -> None:
-        temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         dataset = fixture_dataset("sample", self.root / "data")
         rows = [
             ("u", "a", 5), ("u", "d", 1), ("v", "a", 5), ("v", "b", 5),
@@ -67,6 +66,12 @@ class TrainingEvaluationTest(unittest.TestCase):
                     np.testing.assert_array_equal(graph.diagonal(), np.zeros(5))
                     self.assertAlmostEqual(graph[0, 1], 1 / math.sqrt(2))
                     self.assertAlmostEqual(graph[0, 2], 0.5)
+
+    def test_uniform_top_lengths_keep_list_type(self):
+        fitted = train.train("popularity", self.fold)
+        top = evaluate.evaluate(fitted, self.fold, ks=(1,)).users["top"]
+        self.assertEqual(top.dtype, pl.List(pl.Int32))
+        self.assertEqual(top.list.len().to_list(), [1, 1, 1, 1])
 
     def test_final_refit_excludes_test_items_but_includes_validation_history(self):
         final = prepare_fold(self.parts, "test")
@@ -121,6 +126,14 @@ class TrainingEvaluationTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             train.read_model(path, dataset)
 
+    def test_dataset_candidates_replace_defaults_for_one_model(self):
+        dataset = replace(self.fold.dataset, tuning={"item_knn": ({"neighbors": 7},)})
+        scores = [Mock(ndcg=np.array([[score]])) for score in (0.2, 0.6)]
+        with patch.object(train, "ranking_metrics", side_effect=scores) as scored:
+            chosen = train.tune(replace(self.parts, dataset=dataset), ("item_knn",))
+        self.assertEqual(scored.call_count, 2)
+        self.assertEqual(chosen["item_knn"]["neighbors"], 7)
+
     def test_tuning_uses_ndcg_then_first_candidate_on_tie(self):
         scores = iter((0.2, 0.8, 0.8))
 
@@ -128,7 +141,7 @@ class TrainingEvaluationTest(unittest.TestCase):
             self.assertEqual(tuple(ks), (10,))
             self.assertIs(data, self.fold.ranking)
             score = next(scores)
-            return len(data.users), {"NDCG@10": score, "Recall@10": 1 - score}
+            return Mock(ndcg=np.array([[score]]), recall=np.array([[1-score]]))
 
         with (patch.object(train, "ranking_metrics", side_effect=rank) as scored,
               patch.object(ItemKNN, "prepare", wraps=ItemKNN.prepare) as prepare,
@@ -150,19 +163,6 @@ class TrainingEvaluationTest(unittest.TestCase):
                 np.testing.assert_array_equal(first, second)
             else:
                 self.assertEqual((first != second).nnz, 0)
-
-    def test_coverage_counts_each_recommended_item_once(self) -> None:
-        history = csr_matrix([[1, 0, 0, 0], [1, 0, 0, 0]])
-        relevant = csr_matrix([[0, 1, 0, 0], [0, 1, 0, 0]])
-        data = RankingData((2, 4), np.array([0, 1]), history, history, relevant, 2)
-        scores = np.array([[0, 2, 1, 3], [0, 1, 2, 3]])
-
-        def rank(users, seen, _positive, k):
-            return [dense_top(scores[user].astype(float), row_items(seen, row), k) for row, user in enumerate(users)]
-
-        users, metrics = evaluate.ranking_metrics(rank, data, (1, 2, 10), report=Mock(label="test", enabled=False))
-        self.assertEqual(users, 2)
-        self.assertEqual([metrics[f"Coverage@{k}"] for k in (1, 2, 10)], [0.25, 0.75, 0.75])
 
     def test_item_core_counts_distinct_users_with_any_rating_in_each_training_window(self) -> None:
         dataset = replace(self.parts.dataset, core_n=4)
@@ -204,3 +204,30 @@ class TrainingEvaluationTest(unittest.TestCase):
         same = paired_interval(reports, reports[::-1], k=1, samples=10)
         for diff in same["difference"].values():
             self.assertEqual(diff["ci95"], [0, 0])
+
+
+class MetricsTest(unittest.TestCase):
+    def test_short_tops_and_missing_targets(self):
+        top = np.array([[2, 1, -1], [1, 2, 0], [-1, -1, -1]])
+        relevant = csr_matrix([[0, 1, 0], [1, 0, 1], [0, 0, 0]])
+        recall, ndcg = user_metrics(top, relevant, (1, 2, 10))
+        second = 1 / math.log2(3)
+        np.testing.assert_allclose(recall, [[0, 1, 1], [0, 0.5, 1], [0, 0, 0]])
+        np.testing.assert_allclose(ndcg, [
+            [0, second, second],
+            [0, second / (1 + second), (second + 0.5) / (1 + second)],
+            [0, 0, 0],
+        ])
+
+    def test_coverage_counts_each_recommended_item_once(self) -> None:
+        history = csr_matrix([[1, 0, 0, 0], [1, 0, 0, 0]])
+        relevant = csr_matrix([[0, 1, 0, 0], [0, 1, 0, 0]])
+        data = RankingData((2, 4), np.array([0, 1]), history, history, relevant, 2)
+        scores = np.array([[0, 2, 1, 3], [0, 1, 2, 3]])
+
+        def rank(users, seen, _positive, k):
+            return [dense_top(scores[user].astype(float), row_items(seen, row), k) for row, user in enumerate(users)]
+
+        result = ranking_metrics(rank, data, (1, 2, 10), report=Mock(label="test", enabled=False))
+        metrics = result.summary(np.ones(2, dtype=bool))["metrics"]
+        self.assertEqual([metrics[f"Coverage@{k}"] for k in (1, 2, 10)], [0.25, 0.75, 0.75])

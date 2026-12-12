@@ -2,73 +2,61 @@
 
 import sys
 from collections.abc import Iterable
+from pathlib import Path
 
-from pipeline import download, evaluate, split, train, transform
-from pipeline.datasets import BeautyDataset, BooksDataset, Dataset, ToysDataset
-from pipeline.models import MODELS as MODEL_CLASSES
+from pipeline.datasets import BeautyDataset, BooksDataset, Dataset, ToysDataset, select_datasets
+from pipeline.download import download
+from pipeline.evaluate import DEFAULT_KS, EvaluationReport, evaluate, print_results
+from pipeline.models import MODELS as MODEL_CLASSES, select_models
 from pipeline.ranking import ranking_options
+from pipeline.split import split
 from pipeline.tools.artifacts import outputs
 from pipeline.tools.model_inputs import prepare_fold
+from pipeline.train import train, tune
+from pipeline.transform import transform
 
 
 DATASETS = (BeautyDataset(), BooksDataset(), ToysDataset())
 MODELS = tuple(MODEL_CLASSES)
-KS = evaluate.DEFAULT_KS
+KS = DEFAULT_KS
+
+
+def run_dataset(
+    dataset: Dataset, folder: Path, models: tuple[str, ...], ks: list[int], progress: bool,
+) -> dict[str, EvaluationReport]:
+    """Пройти этапы одного датасета, обрабатывая модели по очереди."""
+    reviews = download(dataset, progress=progress)
+    parts = split(transform(reviews), dataset, folder)
+    params = tune(parts, models, progress=progress)
+    test = prepare_fold(parts, "test", progress=progress)
+    del parts  # Освободить таблицы событий до обучения финальных моделей.
+
+    reports = {}
+    for name in models:
+        fitted = train(name, test, progress=progress, **params[name])
+        reports[name] = evaluate(fitted, test, ks=ks, progress=progress)
+        fitted.save(folder)
+        del fitted
+    return reports
 
 
 def run_pipeline(
     datasets: Iterable[Dataset] | Dataset, models: Iterable[str] = MODELS, *,
     ks: Iterable[int] = KS, progress: bool = False,
-) -> dict[str, dict[str, evaluate.EvaluationReport]]:
-    """Подобрать параметры на validation и оценить переобученные модели на test."""
-    datasets = (datasets,) if isinstance(datasets, Dataset) else tuple(datasets)
-    selected = tuple(dict.fromkeys(models))
-    if not selected or set(selected) - MODEL_CLASSES.keys():
-        raise ValueError(f"Выберите модели из {tuple(MODEL_CLASSES)}")
-    if len({d.name for d in datasets}) != len(datasets):
-        raise ValueError("Имена датасетов не должны повторяться")
+) -> dict[str, dict[str, EvaluationReport]]:
+    """Проверить настройки и опубликовать результаты всех датасетов вместе."""
+    datasets = select_datasets(datasets)
+    models = select_models(models)
     ks = ranking_options(ks)
-    for dataset in datasets:
-        split.protocol(dataset)  # Проверить границы и порог до загрузки исходников.
-
-    results = {}
     with outputs(datasets) as folders:
-        for dataset in datasets:
-            folder = folders[dataset.folder]
-            if progress:
-                print(f"{dataset.name} · подготовка отзывов и разбиение", flush=True)
-            reviews = download.download(dataset)
-            parts = split.split(transform.transform(reviews), dataset, folder)
-
-            if progress:
-                print(f"{dataset.name} · подбор параметров по NDCG@10", flush=True)
-            validation = prepare_fold(parts, "validation")
-            params = {name: train.select_params(name, validation, progress=progress) for name in selected}
-            del validation
-
-            if progress:
-                print(f"{dataset.name} · обучение на train + validation и оценка на test", flush=True)
-            test = prepare_fold(parts, "test")
-            del parts
-            reports = {}
-            for name in selected:
-                fitted = train.train(name, test, progress=progress, **params[name])
-                reports[name] = evaluate.evaluate(fitted, test, ks=ks, progress=progress)
-                fitted.save(folder)
-                del fitted
-            results[dataset.name] = reports
-            del test
-    return results
+        return {
+            dataset.name: run_dataset(dataset, folders[dataset.folder], models, ks, progress)
+            for dataset in datasets
+        }
 
 
 def main() -> None:
-    results = run_pipeline(DATASETS, MODELS, ks=KS, progress=True)
-    for dataset, reports in results.items():
-        for name, report in reports.items():
-            data = report.data
-            print(f"{dataset} / {name} · test · {data['users_evaluated']} пользователей")
-            print(data["training"])
-            print(data["metrics"])
+    print_results(run_pipeline(DATASETS, MODELS, ks=KS, progress=True))
 
 
 if __name__ == "__main__":

@@ -17,6 +17,21 @@ KS = (5, 10, 20)
 
 Параметры каждой категории задаются в [pipeline/datasets/amazon.py](pipeline/datasets/amazon.py). В конструкторе датасета можно переопределить `validation_start` и `test_start` в миллисекундах Unix или как `datetime` с часовым поясом. `training` задаёт базовые параметры, например `{"als": {"iterations": 10}}`. `tuning` задаёт дополнительные варианты, например `{"item_knn": ({"neighbors": 10}, {"neighbors": 40})}`.
 
+В [main.py](main.py) функция `run_pipeline` проверяет настройки и публикует результаты всех категорий вместе. Последовательность этапов для одной категории видна в `run_dataset`. Общие варианты подбора находятся в `DEFAULT_TUNING` в [pipeline/train.py](pipeline/train.py). Настройки `tuning` конкретного датасета заменяют их для указанной модели.
+
+## Где искать этапы
+
+| Задача | С чего начать |
+| --- | --- |
+| Проследить запуск одной категории | [run_dataset](main.py) |
+| Проверить исходник и прочитать события | [download](pipeline/download.py) → [transform](pipeline/transform.py) |
+| Разделить события и выбрать историю для оценки | [split и Split.window](pipeline/split.py) |
+| Применить n-core, собрать словари, пары и цели | [prepare_fold](pipeline/tools/model_inputs.py) |
+| Подобрать параметры и обучить модели | [tune и train](pipeline/train.py) → [классы моделей](pipeline/models/) |
+| Получить топы, посчитать метрики и собрать отчёт | [rank_users](pipeline/ranking.py) → [user_metrics](pipeline/metrics.py) → [evaluate](pipeline/evaluate.py) |
+| Сравнить два набора запусков | [paired_interval](pipeline/comparison.py) |
+| Опубликовать готовые файлы всех категорий | [outputs](pipeline/tools/artifacts.py) |
+
 ## Порядок расчёта
 
 1. Загрузчик использует локальные отзывы из `raw/review_categories`. Если существующий журнал подтверждает файл, повторное чтение для проверки не требуется. Иначе сверяется SHA-256. Скачиваются только отсутствующие или повреждённые отзывы. Карточки товаров не нужны для обучения.
@@ -60,4 +75,4 @@ print(report.data["metrics"])
 - [als_training.ipynb](Amazon-Reviews-2023/als_training.ipynb) обучает ALS на train в памяти и показывает рекомендации на validation.
 - [books_preview.ipynb](Amazon-Reviews-2023/books_preview.ipynb) показывает формат отзывов и локальных карточек Books. Если карточек ещё нет, их можно отдельно получить через `download.ensure_file(dataset.root, dataset.meta)` для `BooksDataset()`.
 
-Тесты запускаются через `python3 -m unittest discover -s tests -q`. Если исходники доступны локально, дополнительно проверяются первые 20 000 отзывов каждой категории.
+Тесты запускаются через `python3 -m unittest discover -s tests -q`. На первых 20 000 локальных отзывах каждой категории тест проверяет разбиение, обучение и повторную оценку из NPZ. Только в этой проверке оба окна по 14 дней отсчитываются от последнего события фрагмента.

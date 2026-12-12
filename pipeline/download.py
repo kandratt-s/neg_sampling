@@ -31,58 +31,63 @@ def show_progress(path: Path, offset: int, size: int) -> None:
           file=sys.stderr, flush=True)
 
 
+def _copy_response(response, path: Path, size: int, *, append: bool) -> None:
+    """Записать ровно запрошенные байты, оставив полученную часть при обрыве."""
+    is_range = getattr(response, "status", None) == 206
+    started = time.monotonic()
+    received = 0
+    with path.open("ab" if append else "wb") as target:
+        while received < size:
+            chunk = response.read(min(size - received, 1024**2))
+            if not chunk:
+                raise IncompleteDownload("Соединение оборвалось до конца файла или диапазона")
+            target.write(chunk)
+            received += len(chunk)
+            elapsed = time.monotonic() - started
+            if is_range and received < size and elapsed > 20 and received < elapsed * 256 * 1024:
+                raise IncompleteDownload("Слишком низкая скорость передачи")
+
+
 def download_chunk(url: str, partial: Path, offset: int, end: int, size: int, start: int) -> None:
-    """Дополнить часть файла байтами от offset до end включительно. start — начало этой части."""
-    position = offset - start
+    """Проверить ответ на запрос диапазона и продолжить запись с нужного байта."""
     if urlsplit(url).hostname == "huggingface.co":
-        # У каждого диапазона свой URL, чтобы CDN вернул подходящий редирект.
+        # Для каждого диапазона нужен отдельный редирект CDN.
         separator = "&" if "?" in url else "?"
         url += f"{separator}pipeline_range={offset}-{end}"
     request = Request(url, headers={"Range": f"bytes={offset}-{end}", "Accept-Encoding": "identity"})
-
     with urlopen(request, timeout=60) as response:
         status = getattr(response, "status", None)
         if status == 206:
             if response.headers.get("Content-Range") != f"bytes {offset}-{end}/{size}":
                 raise IncompleteDownload("Сервер вернул другой диапазон байтов")
+            _copy_response(response, partial, end - offset + 1, append=offset > start)
         elif start == 0 and end == size - 1 and status in (200, None):
             # Сервер без Range присылает файл целиком.
-            offset = position = 0
+            _copy_response(response, partial, size, append=False)
         else:
             raise IncompleteDownload(f"Неожиданный ответ сервера: {status}")
 
-        mode = "ab" if position else "wb"
-        with partial.open(mode) as target:
-            remaining = end - offset + 1
-            started = time.monotonic()
-            received = 0
-            while remaining:
-                chunk = response.read(min(remaining, 1024**2))
-                if not chunk:
-                    raise IncompleteDownload("Соединение оборвалось до конца файла или диапазона")
-                target.write(chunk)
-                remaining -= len(chunk)
-                received += len(chunk)
-                elapsed = time.monotonic() - started
-                if remaining and status == 206 and elapsed > 20 and received < elapsed * 256 * 1024:
-                    raise IncompleteDownload("Слишком низкая скорость передачи")
+
+def _size(path: Path) -> int:
+    return path.stat().st_size if path.exists() else 0
 
 
 def download_range(url: str, partial: Path, start: int, end: int, size: int) -> None:
     """Повторять запрос оставшихся байтов диапазона, сохраняя уже записанную часть."""
     failures = 0
     while True:
-        received = partial.stat().st_size if partial.exists() else 0
+        received = _size(partial)
         offset = start + received
+        if offset > end + 1:
+            raise IncompleteDownload(f"Размер части превышает размер диапазона: {partial}")
         if offset == end + 1:
             return
-
         try:
             download_chunk(url, partial, offset, end, size, start)
         except (URLError, HTTPException, TimeoutError, ConnectionError, IncompleteDownload) as error:
             if isinstance(error, HTTPError) and error.code not in (408, 429) and error.code < 500:
                 raise
-            current = partial.stat().st_size if partial.exists() else 0
+            current = _size(partial)
             failures = 1 if current > received else failures + 1
             if failures >= RETRIES:
                 raise RuntimeError(f"Загрузка остановилась на байте {start + current}: {partial}") from error
@@ -91,50 +96,45 @@ def download_range(url: str, partial: Path, start: int, end: int, size: int) -> 
             time.sleep(delay)
 
 
+def _append_piece(target, piece: Path, start: int) -> None:
+    """Откатить неполную запись, чтобы докачка продолжилась с границы блока."""
+    try:
+        with piece.open("rb") as stream:
+            shutil.copyfileobj(stream, target, 1024**2)
+        target.flush()
+    except BaseException:
+        target.truncate(start)
+        raise
+    piece.unlink()
+
+
 def download_file(url: str, partial: Path, size: int) -> None:
-    """Докачать временный файл. Для Hugging Face диапазоны загружаются параллельно."""
+    """Скачать блоки Hugging Face параллельно и собрать их в исходном порядке."""
     if urlsplit(url).hostname != "huggingface.co":
         download_range(url, partial, 0, size - 1, size)
         return
 
-    prefix = partial.stat().st_size if partial.exists() else 0
+    prefix = _size(partial)
     if prefix == size:
         return
     pieces = partial.with_suffix(".chunks")
     require_plain_path(pieces)
     pieces.mkdir(exist_ok=True)
-    # Первый диапазон может начинаться посередине блока, если .part уже существовал.
-    starts = [prefix, *range((prefix // CHUNK_SIZE + 1) * CHUNK_SIZE, size, CHUNK_SIZE)]
+    next_block = (prefix // CHUNK_SIZE + 1) * CHUNK_SIZE
+    starts = [prefix, *range(next_block, size, CHUNK_SIZE)]
 
     def fetch(start: int) -> Path:
-        """Докачать отдельный диапазон до границы блока и вернуть путь к временному файлу."""
         end = min((start // CHUNK_SIZE + 1) * CHUNK_SIZE, size) - 1
-        piece = pieces / str(end)
-        # Имя части хранит конец блока. -start нужен при смене начального смещения.
-        piece = piece.with_suffix(f".{start}")
+        piece = pieces / f"{end}.{start}"
         require_plain_path(piece)
         download_range(url, piece, start, end, size)
         return piece
 
     with ThreadPoolExecutor(max_workers=WORKERS) as pool, partial.open("ab") as target:
-        futures = [(start, pool.submit(fetch, start)) for start in starts]
-        try:
-            for start, future in futures:
-                piece = future.result()
-                try:
-                    with piece.open("rb") as stream:
-                        shutil.copyfileobj(stream, target, 1024**2)
-                    target.flush()
-                except BaseException:
-                    target.truncate(start)
-                    raise
-                piece.unlink()
-                current = target.tell()
-                if current == size or start // CHUNK_SIZE % 4 == 3:
-                    show_progress(partial, current, size)
-        finally:
-            for _, future in futures:
-                future.cancel()
+        for start, piece in zip(starts, pool.map(fetch, starts)):
+            _append_piece(target, piece, start)
+            if target.tell() == size or start // CHUNK_SIZE % 4 == 3:
+                show_progress(partial, target.tell(), size)
     shutil.rmtree(pieces)
 
 
@@ -175,38 +175,43 @@ def verified(root: Path, path: Path, source: SourceFile) -> bool:
     return sha256(path) == source.sha256 and file_signature(path) == local
 
 
+def _download_verified(path: Path, source: SourceFile) -> None:
+    partial = path.with_suffix(f".{source.sha256[:16]}.part")
+    require_plain_path(partial)
+    prefix = _size(partial)
+    if prefix > source.size:
+        partial.unlink()
+        prefix = 0
+    show_progress(path, prefix, source.size)
+    while True:
+        download_file(source.url, partial, source.size)
+        if _size(partial) == source.size and sha256(partial) == source.sha256:
+            partial.replace(path)
+            return
+        partial.unlink(missing_ok=True)
+        if not prefix:
+            raise ValueError(f"Размер или SHA-256 скачанного файла отличается от описания датасета: {path}")
+        prefix = 0  # Повреждённое начало. Один раз повторить загрузку с нуля.
+
+
 def ensure_file(root: Path, source: SourceFile) -> Path:
-    """Пропустить целый файл или докачать и проверить его перед заменой."""
+    """Вернуть проверенный локальный файл или загрузить новую копию."""
     path = raw_path(root, source.path)
-    size, digest = source.size, source.sha256
-    if (type(size) is not int or size <= 0 or not isinstance(digest, str)
-            or not re.fullmatch(r"[0-9a-f]{64}", digest)):
+    if (type(source.size) is not int or source.size <= 0 or not isinstance(source.sha256, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", source.sha256)):
         raise ValueError("Проверьте размер и SHA-256 в описании датасета")
     path.parent.mkdir(parents=True, exist_ok=True)
     with locked(path.parent):
-        if verified(root, path, source):
-            return path
-        partial = path.with_suffix(f".{digest[:16]}.part")
-        require_plain_path(partial)
-        offset = partial.stat().st_size if partial.exists() else 0
-        if offset > size:
-            partial.unlink()
-            offset = 0
-        show_progress(path, offset, size)
-        while True:
-            download_file(source.url, partial, size)
-            if partial.stat().st_size == size and sha256(partial) == digest:
-                partial.replace(path)
-                return path
-            partial.unlink(missing_ok=True)
-            if not offset:
-                raise ValueError(f"Размер или SHA-256 скачанного файла отличается от описания датасета: {path}")
-            offset = 0
+        if not verified(root, path, source):
+            _download_verified(path, source)
+    return path
 
 
-def download(dataset: DatasetRef) -> Path:
+def download(dataset: DatasetRef, *, progress: bool = False) -> Path:
     """Для обучения нужны только отзывы."""
     config = get_dataset(dataset)
+    if progress:
+        print(f"{config.name} · подготовка отзывов и разбиение", flush=True)
     if config.reviews is None:
         raise ValueError(f"{config.name}: укажите источник отзывов")
     return ensure_file(config.root, config.reviews)

@@ -1,17 +1,35 @@
 """Парные интервалы с общей выборкой пользователей для всех моделей и запусков."""
 
+from dataclasses import dataclass
+
 import numpy as np
+import polars as pl
+
+from pipeline.metrics import METRIC_NAMES
 
 
 PROTOCOL = ("dataset", "partition", "validation_start", "test_start", "reviews_sha256",
             "core_n", "min_rating", "items_in_catalog", "users_evaluated")
 
 
-def differences(a, b):
-    return [key for key in PROTOCOL if a.get(key) != b.get(key)]
+@dataclass(frozen=True)
+class _Group:
+    scores: np.ndarray
+    tops: list[tuple[np.ndarray, np.ndarray]]
+    summary: dict
+
+    def coverage(self, present: np.ndarray, size: int) -> float:
+        """Посчитать объединение товаров отдельно для каждого запуска."""
+        if not size:
+            return 0.0
+        counts = []
+        for owners, items in self.tops:
+            included = items[present[owners]]
+            counts.append(np.count_nonzero(np.bincount(included)))
+        return sum(counts) / (size * len(counts))
 
 
-def _load(reports, k):
+def _runs_by_seed(reports, k):
     runs = {}
     settings = None
     for report in reports:
@@ -39,59 +57,70 @@ def _load(reports, k):
     return runs
 
 
+def _encode_top(table: pl.DataFrame, k: int) -> tuple[np.ndarray, np.ndarray]:
+    """Связать каждую рекомендацию с её пользователем и уплотнить индексы товаров."""
+    lists = table["top"].list.head(k)
+    owners = np.repeat(np.arange(table.height), lists.list.len().to_numpy())
+    ids = lists.explode().drop_nulls().to_numpy()
+    _, codes = np.unique(ids, return_inverse=True)
+    return owners, codes
+
+
+def _group(runs, reference, k, names) -> _Group:
+    first, users = reference
+    keys = ["user_id", "warm", "targets"]
+    values, tops, totals = [], [], []
+    for state in sorted(runs):
+        meta, table = runs[state]
+        mismatch = [key for key in PROTOCOL if first.get(key) != meta.get(key)]
+        if mismatch or not users.select(keys).equals(table.select(keys)):
+            raise ValueError(f"Несопоставимые отчёты: {mismatch or 'пользователи или цели'}")
+        values.append(table.select(names[:2]).to_numpy())
+        totals.append([meta["metrics"][name] for name in names])
+        tops.append(_encode_top(table, k))
+
+    summary = {}
+    for name, scores in zip(names, np.transpose(totals)):
+        summary[name] = {"mean": float(np.mean(scores)),
+                         "std": float(np.std(scores, ddof=1)) if len(scores) > 1 else None}
+    return _Group(np.mean(values, axis=0), tops, summary)
+
+
+def _bootstrap(left: _Group, right: _Group, size: int, samples: int, seed: int) -> np.ndarray:
+    delta = right.scores - left.scores
+    n = len(delta)
+    rng = np.random.default_rng(seed)
+    draws = np.empty((samples, 3))
+    for draw in draws:
+        rows = rng.integers(n, size=n)
+        draw[:2] = delta[rows].mean(axis=0)
+        present = np.bincount(rows, minlength=n) > 0
+        draw[2] = right.coverage(present, size) - left.coverage(present, size)
+    return np.quantile(draws, [0.025, 0.975], axis=0).T
+
+
 def paired_interval(baseline, variant, *, k=10, samples=2000, seed=42):
     """Сравнить два списка EvaluationReport. Разность равна variant − baseline."""
     if type(k) is not int or k <= 0 or type(samples) is not int or samples < 1:
         raise ValueError("K и число выборок должны быть положительными целыми")
-    left, right = _load(baseline, k), _load(variant, k)
+    left, right = _runs_by_seed(baseline, k), _runs_by_seed(variant, k)
     if not left or not right:
         raise ValueError("Обе группы отчётов должны быть непустыми")
     if None not in left and None not in right and left.keys() != right.keys():
         raise ValueError("Для двух вариантов ALS нужны одинаковые seed")
-    seeds = sorted((left.keys() | right.keys()) - {None})
-    first, users = next(iter(left.values()))
-    by_user = ["user_id", "warm", "targets"]
-    names = [f"Recall@{k}", f"NDCG@{k}", f"Coverage@{k}"]
-    n, size = users.height, first["items_in_catalog"]
-    scores, coverage, summary = [], [], {}
-    for label, runs in (("baseline", left), ("variant", right)):
-        values, tops, totals = [], [], []
-        # Детерминированный результат участвует один раз, даже при нескольких запусках ALS.
-        for state in sorted(runs):
-            meta, table = runs[state]
-            mismatch = differences(first, meta)
-            if mismatch or not users.select(by_user).equals(table.select(by_user)):
-                raise ValueError(f"Несопоставимые отчёты: {mismatch or 'пользователи или цели'}")
-            values.append(table.select(names[:2]).to_numpy())
-            totals.append([meta["metrics"][name] for name in names])
-            # Сжать идентификаторы до числа разных рекомендаций и запомнить владельцев.
-            lists = table["top"].list.head(k)
-            owners = np.repeat(np.arange(n), lists.list.len().to_numpy())
-            ids = lists.explode().drop_nulls().to_numpy()
-            _, codes = np.unique(ids, return_inverse=True)
-            tops.append((owners, codes))
-        scores.append(np.mean(values, axis=0))
-        coverage.append(tops)
-        summary[label] = {name: {"mean": float(np.mean(v)),
-                                 "std": float(np.std(v, ddof=1)) if len(v) > 1 else None}
-                          for name, v in zip(names, np.transpose(totals))}
 
-    def mean_coverage(tops, present):
-        if not size:
-            return 0.0
-        counts = (np.count_nonzero(np.bincount(codes[present[owners]])) for owners, codes in tops)
-        return sum(counts) / (size * len(tops))
-
-    delta = scores[1] - scores[0]
-    rng = np.random.default_rng(seed)
-    draws = np.empty((samples, 3))
-    for i in range(samples):
-        rows = rng.integers(n, size=n)
-        draws[i, :2] = delta[rows].mean(axis=0)
-        present = np.bincount(rows, minlength=n) > 0
-        draws[i, 2] = mean_coverage(coverage[1], present) - mean_coverage(coverage[0], present)
-    summary["difference"] = {
-        name: {"mean": summary["variant"][name]["mean"] - summary["baseline"][name]["mean"],
-               "ci95": np.quantile(values, [0.025, 0.975]).tolist()}
-        for name, values in zip(names, draws.T)}
-    return {"users": n, "seeds": seeds, "bootstrap_seed": seed, "samples": samples, **summary}
+    names = [f"{metric}@{k}" for metric in METRIC_NAMES]
+    reference = next(iter(left.values()))
+    first, users = reference
+    base = _group(left, reference, k, names)
+    candidate = _group(right, reference, k, names)
+    intervals = _bootstrap(base, candidate, first["items_in_catalog"], samples, seed)
+    difference = {
+        name: {"mean": candidate.summary[name]["mean"] - base.summary[name]["mean"], "ci95": ci.tolist()}
+        for name, ci in zip(names, intervals)
+    }
+    return {
+        "users": users.height, "seeds": sorted((left.keys() | right.keys()) - {None}),
+        "bootstrap_seed": seed, "samples": samples,
+        "baseline": base.summary, "variant": candidate.summary, "difference": difference,
+    }

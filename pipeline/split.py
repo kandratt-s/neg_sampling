@@ -21,6 +21,14 @@ class Split:
     validation: pl.DataFrame
     test: pl.DataFrame
 
+    def window(self, partition: Partition) -> tuple[tuple[pl.DataFrame, ...], pl.DataFrame]:
+        """Вернуть доступную историю и следующую за ней часть для оценки."""
+        if partition == "validation":
+            return (self.train,), self.validation
+        if partition == "test":
+            return (self.train, self.validation), self.test
+        raise ValueError(f"Неизвестная часть оценки: {partition!r}")
+
 
 def protocol(dataset: Dataset) -> dict:
     validation, test = dataset.split_boundaries()
@@ -34,28 +42,35 @@ def split(events: pl.DataFrame, dataset: Dataset, folder: Path) -> Split:
     settings = protocol(dataset)
     validation, test = settings["validation_start"], settings["test_start"]
     timestamp = pl.col("timestamp")
-    predicates = (timestamp < validation, (timestamp >= validation) & (timestamp < test), timestamp >= test)
-    frames = []
+    predicates = {
+        "train": timestamp < validation,
+        "validation": (timestamp >= validation) & (timestamp < test),
+        "test": timestamp >= test,
+    }
+    frames = {}
     folder.mkdir(parents=True, exist_ok=True)
-    for part, predicate in zip(PARTS, predicates):
+    for part, predicate in predicates.items():
         frame = events.filter(predicate)
         frame.lazy().with_columns(pl.col("user_id", "item_id").cast(pl.String)).sink_parquet(
             folder / f"{part}.parquet", engine="streaming",
             metadata={"split": json.dumps(settings), "part": part},
         )
-        frames.append(frame)
-    return Split(dataset, *frames)
+        frames[part] = frame
+    return Split(dataset, **frames)
 
 
 def read_split(dataset: Dataset) -> Split:
     """Открыть только согласованный комплект с теми же данными и границами."""
-    frames = []
+    settings = protocol(dataset)
+    frames = {}
     for part in PARTS:
         path = dataset.folder / f"{part}.parquet"
         metadata = pl.read_parquet_metadata(path)
-        if metadata.get("part") != part or json.loads(metadata.get("split", "null")) != protocol(dataset):
+        if metadata.get("part") != part or json.loads(metadata.get("split", "null")) != settings:
             raise ValueError(f"Разбиение не соответствует настройкам датасета: {path}")
-        frames.append(pl.scan_parquet(path).with_columns(
-            pl.col("user_id", "item_id").cast(pl.Categorical)
-        ).collect(engine="streaming"))
-    return Split(dataset, *frames)
+        frames[part] = (
+            pl.scan_parquet(path)
+            .with_columns(pl.col("user_id", "item_id").cast(pl.Categorical))
+            .collect(engine="streaming")
+        )
+    return Split(dataset, **frames)
