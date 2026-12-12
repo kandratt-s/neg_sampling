@@ -1,12 +1,16 @@
 """Проверка и загрузка файлов датасета."""
 
 import json
+import random
 import re
 import shutil
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from email.utils import parsedate_to_datetime
 from http.client import HTTPException
+from itertools import batched
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
@@ -19,7 +23,7 @@ from pipeline.tools.progress import Progress
 
 CHUNK_SIZE = 64 * 1024**2
 RETRIES = 12
-WORKERS = 8
+WORKERS = 2
 
 
 class IncompleteDownload(Exception):
@@ -73,28 +77,85 @@ def _size(path: Path) -> int:
     return path.stat().st_size if path.exists() else 0
 
 
-def download_range(url: str, partial: Path, start: int, end: int, size: int) -> None:
-    """Повторять запрос оставшихся байтов диапазона, сохраняя уже записанную часть."""
-    failures = 0
-    while True:
-        received = _size(partial)
-        offset = start + received
-        if offset > end + 1:
-            raise IncompleteDownload(f"Размер части превышает размер диапазона: {partial}")
-        if offset == end + 1:
-            return
+def _retry_after(error: HTTPError) -> float:
+    """Retry-After может содержать число секунд или дату HTTP."""
+    value = (error.headers or {}).get("Retry-After", "").strip()
+    if value.isdecimal():
+        return float(value)
+    try:
+        return max(0.0, parsedate_to_datetime(value).timestamp() - time.time())
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+
+
+@dataclass(frozen=True)
+class _Range:
+    path: Path
+    start: int
+    end: int
+
+
+@dataclass
+class _Download:
+    url: str
+    size: int
+    workers: int = WORKERS
+
+    def fetch(self, part: _Range) -> Exception | None:
+        """Одна попытка. Временные ошибки обрабатываются вместе после завершения запросов."""
+        offset = part.start + _size(part.path)
+        if offset > part.end + 1:
+            raise IncompleteDownload(f"Размер части превышает размер диапазона: {part.path}")
+        if offset == part.end + 1:
+            return None
         try:
-            download_chunk(url, partial, offset, end, size, start)
-        except (URLError, HTTPException, TimeoutError, ConnectionError, IncompleteDownload) as error:
-            if isinstance(error, HTTPError) and error.code not in (408, 429) and error.code < 500:
+            download_chunk(self.url, part.path, offset, part.end, self.size, part.start)
+        except HTTPError as error:
+            if error.code not in (408, 429) and error.code < 500:
                 raise
-            current = _size(partial)
-            failures = 1 if current > received else failures + 1
+            error.close()
+            return error
+        except (URLError, HTTPException, TimeoutError, ConnectionError, IncompleteDownload) as error:
+            return error
+        return None
+
+    def pause(self, errors: list[Exception], failures: int) -> None:
+        limits = [e for e in errors if isinstance(e, HTTPError) and e.code == 429]
+        if limits:
+            self.workers = 1
+            reason = "HTTP 429 · сервер ограничил частоту запросов · продолжим в один поток"
+            delay = max(_retry_after(e) for e in limits) or min(30 * 2 ** (failures - 1), 300)
+        else:
+            reason = str(errors[0])
+            delay = min(2 ** failures, 30)
+        delay += random.uniform(0.5, 2.0)
+        print(f"{reason} · общая пауза {delay:.1f} с", file=sys.stderr, flush=True)
+        time.sleep(delay)
+
+    def complete(self, parts: tuple[_Range, ...], pool: ThreadPoolExecutor | None = None) -> None:
+        """Не запускать следующую группу до завершения текущей и общей паузы."""
+        failures = 0
+        pending = list(parts)
+        while pending:
+            batch = pending[:self.workers]
+            before = sum(_size(part.path) for part in batch)
+            results = pool.map(self.fetch, batch) if pool else map(self.fetch, batch)
+            errors = []
+            for part, error in zip(batch, results, strict=True):
+                if error is None:
+                    pending.remove(part)
+                else:
+                    errors.append(error)
+            if not errors:
+                failures = 0
+                continue
+            received = sum(_size(part.path) for part in batch)
+            failures = 1 if received > before else failures + 1
             if failures >= RETRIES:
-                raise RuntimeError(f"Загрузка остановилась на байте {start + current}: {partial}") from error
-            delay = min(2**failures, 30)
-            print(f"{partial.name}: {error}. Повтор через {delay} с.", file=sys.stderr, flush=True)
-            time.sleep(delay)
+                offset = pending[0].start + _size(pending[0].path)
+                raise RuntimeError(f"Загрузка остановилась на байте {offset} после {failures} попыток · "
+                                   f"{errors[0]}") from errors[0]
+            self.pause(errors, failures)
 
 
 def _append_piece(target, piece: Path, start: int) -> None:
@@ -111,8 +172,9 @@ def _append_piece(target, piece: Path, start: int) -> None:
 
 def download_file(url: str, partial: Path, size: int, *, progress: bool = False) -> None:
     """Скачать блоки Hugging Face параллельно и собрать их в исходном порядке."""
+    transfer = _Download(url, size)
     if urlsplit(url).hostname != "huggingface.co":
-        download_range(url, partial, 0, size - 1, size)
+        transfer.complete((_Range(partial, 0, size - 1),))
         return
 
     prefix = _size(partial)
@@ -124,18 +186,20 @@ def download_file(url: str, partial: Path, size: int, *, progress: bool = False)
     next_block = (prefix // CHUNK_SIZE + 1) * CHUNK_SIZE
     starts = [prefix, *range(next_block, size, CHUNK_SIZE)]
 
-    def fetch(start: int) -> Path:
-        end = min((start // CHUNK_SIZE + 1) * CHUNK_SIZE, size) - 1
-        piece = pieces / f"{end}.{start}"
-        require_plain_path(piece)
-        download_range(url, piece, start, end, size)
-        return piece
+    def ranges():
+        for start in starts:
+            end = min((start // CHUNK_SIZE + 1) * CHUNK_SIZE, size) - 1
+            piece = pieces / f"{end}.{start}"
+            require_plain_path(piece)
+            yield _Range(piece, start, end)
 
     with ThreadPoolExecutor(max_workers=WORKERS) as pool, partial.open("ab") as target:
-        for start, piece in zip(starts, pool.map(fetch, starts)):
-            _append_piece(target, piece, start)
-            if progress and (target.tell() == size or start // CHUNK_SIZE % 4 == 3):
-                show_progress(partial, target.tell(), size)
+        for parts in batched(ranges(), WORKERS):
+            transfer.complete(parts, pool)
+            for part in parts:
+                _append_piece(target, part.path, part.start)
+                if progress and (target.tell() == size or part.start // CHUNK_SIZE % 4 == 3):
+                    show_progress(partial, target.tell(), size)
     shutil.rmtree(pieces)
 
 

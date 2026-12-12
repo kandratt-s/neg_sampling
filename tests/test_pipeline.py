@@ -12,8 +12,9 @@ from datetime import datetime
 from io import BytesIO, StringIO
 from itertools import islice
 from pathlib import Path
-from threading import Event
+from threading import Barrier, Event
 from typing import Any
+from urllib.error import HTTPError
 from urllib.request import Request
 from unittest.mock import patch
 
@@ -194,6 +195,72 @@ class PipelineTest(unittest.TestCase):
               patch.object(download, "RETRIES", 1), self.assertRaises(RuntimeError)):
             download.ensure_file(self.root, self.reviews)
         self.assertEqual(list(self.raw.parent.iterdir()), [])
+
+    def test_rate_limit_pauses_both_workers_then_resumes_in_order(self):
+        body = b"abcdefghijklmnop"
+        target = self.base / "test.part"
+        target.write_bytes(body[:2])
+        initial = Barrier(2, timeout=3)
+        requests = []
+        delays = []
+
+        def serve(request, **kwargs):
+            start, end = map(int, request.get_header("Range").split("=")[1].split("-"))
+            requests.append(start)
+            if not delays:
+                initial.wait()
+                delay = "20" if start == 2 else "60"
+                raise HTTPError(request.full_url, 429, "Too Many Requests", {"Retry-After": delay}, None)
+            response = BytesIO(body[start:end + 1])
+            response.status = 206
+            response.headers = {"Content-Range": f"bytes {start}-{end}/{len(body)}"}
+            return response
+
+        with (patch.object(download, "CHUNK_SIZE", 4), patch.object(download, "urlopen", side_effect=serve),
+              patch.object(download.time, "sleep", side_effect=delays.append),
+              patch.object(download.random, "uniform", return_value=0.75), redirect_stderr(StringIO()) as log):
+            download.download_file("https://huggingface.co/example", target, len(body))
+        self.assertCountEqual(requests[:2], [2, 4])
+        self.assertEqual(delays, [60.75])
+        self.assertEqual(requests[2:], [2, 4, 8, 12])
+        self.assertEqual(log.getvalue().count("HTTP 429"), 1)
+        self.assertEqual(target.read_bytes(), body)
+
+    def test_rate_limit_accepts_http_date_and_retries_only_failed_part(self):
+        body = b"abcdefgh"
+        target = self.base / "test.part"
+        offsets = []
+
+        def serve(request, **kwargs):
+            start, end = map(int, request.get_header("Range").split("=")[1].split("-"))
+            offsets.append(start)
+            if start == 4 and offsets.count(4) == 1:
+                headers = {"Retry-After": "Thu, 01 Jan 1970 00:01:00 GMT"}
+                raise HTTPError(request.full_url, 429, "Too Many Requests", headers, None)
+            response = BytesIO(body[start:end + 1])
+            response.status = 206
+            response.headers = {"Content-Range": f"bytes {start}-{end}/{len(body)}"}
+            return response
+
+        with (patch.object(download, "CHUNK_SIZE", 4), patch.object(download, "urlopen", side_effect=serve),
+              patch.object(download.time, "time", return_value=12), patch.object(download.time, "sleep") as wait,
+              patch.object(download.random, "uniform", return_value=1)):
+            download.download_file("https://huggingface.co/example", target, len(body))
+        wait.assert_called_once_with(49)
+        self.assertCountEqual(offsets, [0, 4, 4])
+        self.assertEqual(target.read_bytes(), body)
+
+    def test_repeated_rate_limits_back_off_and_stop(self):
+        def reject(request, **kwargs):
+            raise HTTPError(request.full_url, 429, "Too Many Requests", {"Retry-After": "bad"}, None)
+
+        with (patch.object(download, "RETRIES", 3), patch.object(download, "urlopen", side_effect=reject) as get,
+              patch.object(download.time, "sleep") as wait, patch.object(download.random, "uniform", return_value=1),
+              self.assertRaisesRegex(RuntimeError, "429")):
+            download.ensure_file(self.root, self.reviews)
+        self.assertEqual([call.args[0] for call in wait.call_args_list], [31, 61])
+        self.assertEqual(get.call_count, 3)
+        self.assertFalse(self.raw.exists())
 
     def test_parallel_ranges_keep_existing_prefix(self) -> None:
         self.raw.parent.mkdir(parents=True)
