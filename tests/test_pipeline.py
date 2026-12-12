@@ -12,6 +12,7 @@ from datetime import datetime
 from io import BytesIO, StringIO
 from itertools import islice
 from pathlib import Path
+from threading import Event
 from typing import Any
 from urllib.request import Request
 from unittest.mock import patch
@@ -22,6 +23,7 @@ import polars as pl
 import main
 from pipeline import download, evaluate, split, train, transform
 from pipeline.models import MODELS
+from pipeline.tools.progress import Progress
 from pipeline.tools import files as file_tools, model_inputs
 from pipeline.datasets import Dataset, SourceFile, get_dataset
 
@@ -77,6 +79,44 @@ class PipelineTest(unittest.TestCase):
         self.journal = self.root / "raw/verified.json"
         self.enterContext(redirect_stdout(StringIO()))
         self.enterContext(redirect_stderr(StringIO()))
+
+    def test_progress_and_silent_runs_produce_the_same_results(self):
+        self.origin.write_bytes(payload(TRAIN + [("a", "z", 5, VALIDATION)] + TEST + INVALID))
+        dataset = replace(self.dataset, reviews=source_file(self.origin, self.reviews.path))
+        with redirect_stderr(StringIO()) as quiet:
+            expected = main.run_pipeline(dataset, ["item_knn"])["books"]["item_knn"]
+        self.assertEqual(quiet.getvalue(), "")
+        with redirect_stderr(StringIO()) as stream:
+            actual = main.run_pipeline(dataset, ["item_knn"], progress=True)["books"]["item_knn"]
+        self.assertTrue(expected.users.equals(actual.users))
+        self.assertEqual(expected.data["metrics"], actual.data["metrics"])
+        log = stream.getvalue()
+        previous = -1
+        for message in ("локальный файл", "чтение JSONL", "8 валидных отзывов",
+                        "train.parquet · записано 5", "validation.parquet · записано 1",
+                        "test.parquet · записано 2", "books/validation · [1/4]", "Вариант 1/3",
+                        "books/test · [4/4]", "Запись item_knn.npz", "Результаты сохранены"):
+            position = log.index(message)
+            self.assertGreater(position, previous)
+            previous = position
+
+    def test_progress_with_no_valid_rows_preserves_schema(self):
+        self.origin.write_bytes(payload(INVALID))
+        self.assertTrue(transform.transform(self.origin, progress=True).equals(transform.transform(self.origin)))
+
+    def test_long_step_reports_elapsed_time_and_propagates_errors(self):
+        updated = Event()
+
+        def capture(message, **kwargs):
+            if "прошло" in message:
+                updated.set()
+
+        with (patch("pipeline.tools.progress.UPDATE_SECONDS", 0.01),
+              patch("pipeline.tools.progress.tqdm.write", side_effect=capture),
+              self.assertRaisesRegex(RuntimeError, "сбой")):
+            with Progress("books", True).step("Подготовка"):
+                self.assertTrue(updated.wait(timeout=2))
+                raise RuntimeError("сбой")
 
     def test_no_sidecars_or_download_for_existing_reviews(self):
         self.raw.parent.mkdir(parents=True)
@@ -199,18 +239,21 @@ class PipelineTest(unittest.TestCase):
             runpy.run_path(str(PROJECT / "main.py"), run_name="__main__")
 
     def test_only_three_parts_and_final_weights_are_written(self):
+        validation = [("a", "z", 5, VALIDATION)]
+        self.origin.write_bytes(payload(TRAIN + validation + TEST + INVALID))
+        dataset = replace(self.dataset, reviews=source_file(self.origin, self.reviews.path))
         with (patch.object(np, "savez", wraps=np.savez) as save,
               patch.object(model_inputs, "training_corpus", wraps=model_inputs.training_corpus) as core,
               patch.object(model_inputs, "build_axes", wraps=model_inputs.build_axes) as axes,
               patch.object(model_inputs, "evaluation_data", wraps=model_inputs.evaluation_data) as targets):
-            results = main.run_pipeline(self.dataset, ks=(1, 2))["books"]
+            results = main.run_pipeline(dataset, ks=(1, 2))["books"]
         self.assertEqual([save.call_count, core.call_count, axes.call_count, targets.call_count], [3, 2, 2, 2])
         self.assertEqual(set(results), {"als", "item_knn", "popularity"})
         files = {self.raw} | {self.dataset.folder / filename for filename in (
             "train.parquet", "validation.parquet", "test.parquet", "als.npz", "item_knn.npz", "popularity.npz")}
         self.assertEqual({p for p in self.root.rglob("*") if p.is_file() or p.is_symlink()}, files)
         self.assertEqual({p.name for p in self.root.iterdir()}, {"raw", "artifacts"})
-        for part, expected in zip(split.PARTS, (TRAIN, [], TEST)):
+        for part, expected in zip(split.PARTS, (TRAIN, validation, TEST)):
             actual = pl.read_parquet(self.dataset.folder / f"{part}.parquet")
             self.assertEqual(actual.schema, SCHEMA)
             self.assertEqual(Counter(actual.rows()), Counter(expected))

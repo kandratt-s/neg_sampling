@@ -6,7 +6,7 @@ from typing import Self
 import numpy as np
 from scipy.sparse import csr_matrix
 
-from pipeline.ranking import RankedBatch, row_items, unseen_prefix
+from pipeline.ranking import RankedBatch, row_items, unseen_mask, unseen_prefix
 from pipeline.tools.model_inputs import Fold
 from pipeline.tools.progress import Progress
 
@@ -29,7 +29,7 @@ class ItemKNN(ModelInterface):
 
     def fit(self, item_users: csr_matrix, report: Progress | None = None) -> Self:
         """Построить граф косинусных соседей без петель."""
-        from implicit.nearest_neighbours import ItemItemRecommender, normalize
+        from implicit.nearest_neighbours import all_pairs_knn, normalize
 
         report = report or Progress("Item-KNN")
         items = item_users.shape[0]
@@ -40,10 +40,10 @@ class ItemKNN(ModelInterface):
         report("нормализация матрицы для Item-KNN")
         weighted = normalize(item_users).T.tocsr()
         report(f"поиск соседей Item-KNN — {items:,} товаров")
-        model = ItemItemRecommender(K=min(self.neighbors + 1, items), num_threads=self.num_threads)
-        model.fit(weighted, show_progress=report.enabled)
+        neighbors = min(self.neighbors + 1, items)
+        graph = all_pairs_knn(weighted, neighbors, num_threads=self.num_threads, show_progress=report.enabled)
         del weighted
-        self.graph = _remove_self_neighbors(model.similarity, self.neighbors)
+        self.graph = _remove_self_neighbors(graph.tocsr(), self.neighbors)
         return self
 
     def matches_shape(self, users: int, items: int) -> bool:
@@ -59,11 +59,16 @@ class ItemKNN(ModelInterface):
     def rank(self, users, seen, positive, k):
         scores = positive @ self.graph
         tops = RankedBatch()
+        default = np.arange(min(k, self.graph.shape[1]))
         for row in range(scores.shape[0]):
             start, end = scores.indptr[row:row + 2]
             items, values = scores.indices[start:end], scores.data[start:end]
             excluded = row_items(seen, row)
-            eligible = ~np.isin(items, excluded, assume_unique=True)
+            if not len(items):
+                top = unseen_prefix(self.graph.shape[1], excluded, k) if len(excluded) else default
+                tops.add(top, True)
+                continue
+            eligible = unseen_mask(items, excluded)
             items, values = items[eligible], values[eligible]
             top = items[np.lexsort((items, -values))[:k]]
             if len(top) < k:

@@ -3,7 +3,9 @@
 import os
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import dataclass
+from itertools import batched
 from typing import Any
 
 import numpy as np
@@ -54,6 +56,16 @@ def unseen_prefix(size: int, excluded: ItemIndices, k: int) -> ItemIndices:
     return positions + np.searchsorted(excluded - np.arange(len(excluded)), positions, side="right")
 
 
+def unseen_mask(items: ItemIndices, seen: ItemIndices) -> np.ndarray:
+    """Проверить кандидатов по отсортированной строке истории CSR."""
+    if not len(seen):
+        return np.ones(len(items), dtype=bool)
+    if len(seen) == 1:
+        return items != seen[0]
+    positions = np.searchsorted(seen, items)
+    return items != seen.take(positions, mode="clip")
+
+
 def dense_top(scores: np.ndarray, seen: ItemIndices, k: int) -> ItemIndices:
     """Найти точный топ-K, разрешая ничьи по возрастанию индекса товара."""
     if not np.isfinite(scores).all():
@@ -77,7 +89,9 @@ def ranking_options(ks: Iterable[int]) -> list[int]:
     return sorted(set(ks))
 
 
-def rank_users(rank: Ranker, data: RankingData, k: int, report: Progress) -> tuple[np.ndarray, np.ndarray]:
+def rank_users(
+    rank: Ranker, data: RankingData, k: int, report: Progress, *, dense: bool = False,
+) -> tuple[np.ndarray, np.ndarray]:
     """Ранжировать батчами в порядке строк. Индекс −1 заполняет неполные топы."""
     n = len(data.users)
     catalog = data.shape[1]
@@ -88,21 +102,40 @@ def rank_users(rank: Ranker, data: RankingData, k: int, report: Progress) -> tup
         report("ранжирование — 0/0 пользователей")
         return items, index_only
 
-    # Плотные оценки ALS занимают до 16 МиБ на поток при обычном размере каталога.
-    batch = max(1, min(256, (16 << 20) // (4 * max(1, catalog))))
+    batch, workers = _batch_plan(n, catalog, dense)
     starts = range(0, n, batch)
-    workers = min(8, len(os.sched_getaffinity(0)), len(starts))
 
     def recommend(start: int):
         part = slice(start, start + batch)
         return rank(data.users[part], data.seen[part], data.positive[part], k)
 
-    with (threadpool_limits(limits=1, user_api="blas"), ThreadPoolExecutor(workers) as pool,
-          tqdm(total=n, desc=f"{report.label}: ранжирование", unit="польз.", disable=not report.enabled) as bar):
-        for start, tops in zip(starts, pool.map(recommend, starts)):
+    with tqdm(total=n, desc=f"{report.label}: ранжирование", unit="польз.", disable=not report.enabled) as bar:
+        for start, tops in _rank_batches(recommend, starts, workers, dense):
             if isinstance(tops, RankedBatch):
                 index_only[start:start + len(tops)] = tops.index_only
             for row, top in enumerate(tops, start):
                 items[row, :len(top)] = top
             bar.update(len(tops))
     return items, index_only
+
+
+def _batch_plan(users: int, catalog: int, dense: bool) -> tuple[int, int]:
+    if not dense:
+        return 1024, 1
+    # Для плотных оценок ALS оставляем около 16 МиБ на поток.
+    batch = max(1, min(256, (16 << 20) // (4 * max(1, catalog))))
+    # На маленьких каталогах время уходит на передачу коротких задач между потоками.
+    workers = min(8, len(os.sched_getaffinity(0)), 1 + catalog // 25_000)
+    return batch, min(workers, (users + batch - 1) // batch)
+
+
+def _rank_batches(recommend, starts: range, workers: int, dense: bool):
+    with threadpool_limits(limits=1, user_api="blas") if dense else nullcontext():
+        if workers == 1:
+            for start in starts:
+                yield start, recommend(start)
+            return
+        with ThreadPoolExecutor(workers) as pool:
+            # Ограничиваем очередь задач при большом числе маленьких батчей ALS.
+            for block in batched(starts, workers * 8):
+                yield from zip(block, pool.map(recommend, block))

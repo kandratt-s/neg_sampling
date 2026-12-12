@@ -10,6 +10,7 @@ from pipeline.tools.model_inputs import Fold
 
 class ModelInterface(ABC):
     NAME: ClassVar[str]
+    DENSE_SCORES: ClassVar[bool] = False
 
     @staticmethod
     @abstractmethod

@@ -31,11 +31,13 @@ def evaluate(
     data = fold.ranking
     report = Progress(f"{fold.dataset.name}/{source.model.NAME}/{fold.partition}", progress)
     started = perf_counter()
-    scores = ranking_metrics(source.model.rank, data, ks, report=report)
+    scores = ranking_metrics(source.model.rank, data, ks, report=report, dense=source.model.DENSE_SCORES)
     warm = np.diff(data.positive.indptr) > 0
     targets = np.diff(data.relevant.indptr)
-    groups = scores.groups(warm, targets)
-    users = scores.users(data.user_ids, warm, targets)
+    with report.step("Покрытие каталога и метрики по группам"):
+        groups = scores.groups(warm, targets)
+        users = scores.users(data.user_ids, warm, targets)
+    report(f"Оценено {users.height:,} пользователей · каталог из {data.shape[1]:,} товаров")
     return EvaluationReport({
         **source.metadata, "k": ks, "metrics": groups["all"]["metrics"], "groups": groups,
         "ranking_seconds": perf_counter() - started, "users_evaluated": users.height,

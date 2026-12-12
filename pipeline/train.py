@@ -37,11 +37,12 @@ class TrainedModel:
         if not self.model.matches_shape(*shape) or list(shape) != self.metadata["shape"]:
             raise ValueError("Размер обученной модели не совпадает с каталогом")
 
-    def save(self, folder: Path) -> None:
+    def save(self, folder: Path, *, progress: bool = False) -> None:
         if self.metadata["partition"] != "test":
             raise ValueError("Можно сохранить только модель, обученную на train + validation")
         path = folder / f"{self.model.NAME}.npz"
-        np.savez(path, metadata=json.dumps(self.metadata), **self.model.state_dict())
+        with Progress(self.metadata["dataset"], progress).step(f"Запись {path.name}"):
+            np.savez(path, metadata=json.dumps(self.metadata), **self.model.state_dict())
 
 
 def _valid_param(name: str, value: Any, default: Any) -> bool:
@@ -85,27 +86,47 @@ def _candidates(name: str, dataset: Dataset) -> list[dict]:
 
 def tune(parts: Split, models: Iterable[str], *, progress: bool = False) -> dict[str, dict]:
     """Подобрать параметры всех моделей на одном разбиении validation."""
+    grids = {name: _candidates(name, parts.dataset) for name in models}
+    if parts.validation.is_empty() or all(len(grid) == 1 for grid in grids.values()):
+        reason = "validation пуста" if parts.validation.is_empty() else "по одному варианту параметров"
+        Progress(parts.dataset.name, progress)(f"Подбор пропущен · {reason}")
+        return {name: grid[0] for name, grid in grids.items()}
     validation = prepare_fold(parts, "validation", progress=progress)
-    return {name: select_params(name, validation, progress=progress) for name in models}
+    return {name: _best_params(name, grid, validation, progress) for name, grid in grids.items()}
 
 
 def select_params(name: str, fold: Fold, *, progress: bool = False) -> dict:
     """Проверить базовую конфигурацию первой. При ничьей или пустой validation оставить первую."""
     if fold.partition != "validation":
         raise ValueError("Подбор параметров допускается только на validation")
-    variants = _candidates(name, fold.dataset)
-    cls = MODELS[name]
-    values = cls.prepare(fold)
+    return _best_params(name, _candidates(name, fold.dataset), fold, progress)
+
+
+def _best_params(name: str, variants: list[dict], fold: Fold, progress: bool) -> dict:
     report = Progress(f"{fold.dataset.name}/{name}/validation", progress)
+    if len(variants) == 1 or not fold.ranking.relevant.nnz:
+        reason = "один вариант параметров" if len(variants) == 1 else "нет доступных целей"
+        report(f"Подбор пропущен · {reason}")
+        return variants[0]
 
-    def ndcg_at_ten(params: dict) -> float:
+    cls = MODELS[name]
+    with report.step("Подготовка входных данных модели"):
+        values = cls.prepare(fold)
+    varying = [key for key in variants[0] if any(v[key] != variants[0][key] for v in variants)]
+
+    def ndcg_at_ten(i: int) -> float:
+        params = variants[i]
+        label = f"Вариант {i + 1}/{len(variants)}"
+        report(f"{label} · " + ", ".join(f"{key}={params[key]}" for key in varying))
         model = cls(**params).fit(values, report)
-        scores = ranking_metrics(model.rank, fold.ranking, (10,), report=report)
-        score = float(scores.ndcg.mean()) if scores.ndcg.size else None
-        report(f"{params} NDCG@10={score}")
-        return score if score is not None else -1
+        scores = ranking_metrics(model.rank, fold.ranking, (10,), report=report, dense=model.DENSE_SCORES)
+        score = float(scores.ndcg.mean())
+        report(f"{label} · NDCG@10 = {score:.6f}")
+        return score
 
-    return max(variants, key=ndcg_at_ten)
+    best = max(range(len(variants)), key=ndcg_at_ten)
+    report(f"Выбран вариант {best + 1}/{len(variants)}")
+    return variants[best]
 
 
 def train(name: str, fold: Fold, *, progress: bool = False, **overrides: Any) -> TrainedModel:
@@ -113,7 +134,10 @@ def train(name: str, fold: Fold, *, progress: bool = False, **overrides: Any) ->
     params = training_params(name, fold.dataset, overrides)
     cls = MODELS[name]
     report = Progress(f"{fold.dataset.name}/{name}/{fold.partition}", progress)
-    values = cls.prepare(fold)
+    with report.step("Подготовка входных данных модели"):
+        values = cls.prepare(fold)
+    history = "train + validation" if fold.partition == "test" else "train"
+    report(f"Обучение на {history}")
     started = perf_counter()
     model = cls(**params).fit(values, report)
     return TrainedModel(model, {

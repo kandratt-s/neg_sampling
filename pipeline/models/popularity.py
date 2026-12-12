@@ -5,7 +5,7 @@ from typing import Self
 
 import numpy as np
 
-from pipeline.ranking import RankedBatch, row_items
+from pipeline.ranking import RankedBatch, row_items, unseen_mask
 from pipeline.tools.model_inputs import Fold
 from pipeline.tools.progress import Progress
 
@@ -44,11 +44,16 @@ class Popularity(ModelInterface):
 
     def rank(self, users, seen, positive, k):
         tops = RankedBatch()
+        default = self.order[:k]
+        tied = len(default) and self.counts[default[0]] == self.counts[self.order[-1]]
         for row in range(len(users)):
             excluded = row_items(seen, row)
+            if not len(excluded):
+                tops.add(default, tied)
+                continue
             prefix = self.order[:k + len(excluded)]
-            top = prefix[~np.isin(prefix, excluded, assume_unique=True)][:k]
+            top = prefix[unseen_mask(prefix, excluded)][:k]
             tail = self.order[-len(excluded) - 1:]
-            last = tail[~np.isin(tail, excluded, assume_unique=True)]
+            last = tail[unseen_mask(tail, excluded)]
             tops.add(top, len(top) and self.counts[top[0]] == self.counts[last[-1]])
         return tops

@@ -14,6 +14,7 @@ from urllib.request import Request, urlopen
 
 from pipeline.datasets import DatasetRef, SourceFile, get_dataset
 from pipeline.tools.files import file_signature, locked, sha256
+from pipeline.tools.progress import Progress
 
 
 CHUNK_SIZE = 64 * 1024**2
@@ -108,7 +109,7 @@ def _append_piece(target, piece: Path, start: int) -> None:
     piece.unlink()
 
 
-def download_file(url: str, partial: Path, size: int) -> None:
+def download_file(url: str, partial: Path, size: int, *, progress: bool = False) -> None:
     """Скачать блоки Hugging Face параллельно и собрать их в исходном порядке."""
     if urlsplit(url).hostname != "huggingface.co":
         download_range(url, partial, 0, size - 1, size)
@@ -133,7 +134,7 @@ def download_file(url: str, partial: Path, size: int) -> None:
     with ThreadPoolExecutor(max_workers=WORKERS) as pool, partial.open("ab") as target:
         for start, piece in zip(starts, pool.map(fetch, starts)):
             _append_piece(target, piece, start)
-            if target.tell() == size or start // CHUNK_SIZE % 4 == 3:
+            if progress and (target.tell() == size or start // CHUNK_SIZE % 4 == 3):
                 show_progress(partial, target.tell(), size)
     shutil.rmtree(pieces)
 
@@ -157,7 +158,7 @@ def raw_path(root: Path, configured: Path | str) -> Path:
     return path
 
 
-def verified(root: Path, path: Path, source: SourceFile) -> bool:
+def verified(root: Path, path: Path, source: SourceFile, report: Progress = Progress("raw")) -> bool:
     """Уже проверенный исходник из старого журнала не нужно перечитывать."""
     local = file_signature(path)
     if not local or local["size"] != source.size:
@@ -172,20 +173,25 @@ def verified(root: Path, path: Path, source: SourceFile) -> bool:
                 return True
         except (ValueError, KeyError, TypeError):
             pass
-    return sha256(path) == source.sha256 and file_signature(path) == local
+    with report.step(f"Проверка SHA-256 · {path.name}"):
+        return sha256(path) == source.sha256 and file_signature(path) == local
 
 
-def _download_verified(path: Path, source: SourceFile) -> None:
+def _download_verified(path: Path, source: SourceFile, report: Progress) -> None:
     partial = path.with_suffix(f".{source.sha256[:16]}.part")
     require_plain_path(partial)
     prefix = _size(partial)
     if prefix > source.size:
         partial.unlink()
         prefix = 0
-    show_progress(path, prefix, source.size)
     while True:
-        download_file(source.url, partial, source.size)
-        if _size(partial) == source.size and sha256(partial) == source.sha256:
+        if report.enabled:
+            show_progress(path, prefix, source.size)
+        with report.step(f"Загрузка {path.name}"):
+            download_file(source.url, partial, source.size, progress=report.enabled)
+        with report.step(f"Проверка SHA-256 после загрузки · {path.name}"):
+            valid = _size(partial) == source.size and sha256(partial) == source.sha256
+        if valid:
             partial.replace(path)
             return
         partial.unlink(missing_ok=True)
@@ -194,24 +200,25 @@ def _download_verified(path: Path, source: SourceFile) -> None:
         prefix = 0  # Повреждённое начало. Один раз повторить загрузку с нуля.
 
 
-def ensure_file(root: Path, source: SourceFile) -> Path:
+def ensure_file(root: Path, source: SourceFile, *, report: Progress = Progress("raw")) -> Path:
     """Вернуть проверенный локальный файл или загрузить новую копию."""
     path = raw_path(root, source.path)
     if (type(source.size) is not int or source.size <= 0 or not isinstance(source.sha256, str)
             or not re.fullmatch(r"[0-9a-f]{64}", source.sha256)):
         raise ValueError("Проверьте размер и SHA-256 в описании датасета")
     path.parent.mkdir(parents=True, exist_ok=True)
+    report(f"Проверка {path.name} · {source.size / 1024**3:.2f} ГиБ")
     with locked(path.parent):
-        if not verified(root, path, source):
-            _download_verified(path, source)
+        if verified(root, path, source, report):
+            report("Использую локальный файл")
+        else:
+            _download_verified(path, source, report)
     return path
 
 
 def download(dataset: DatasetRef, *, progress: bool = False) -> Path:
     """Для обучения нужны только отзывы."""
     config = get_dataset(dataset)
-    if progress:
-        print(f"{config.name} · подготовка отзывов и разбиение", flush=True)
     if config.reviews is None:
         raise ValueError(f"{config.name}: укажите источник отзывов")
-    return ensure_file(config.root, config.reviews)
+    return ensure_file(config.root, config.reviews, report=Progress(config.name, progress))

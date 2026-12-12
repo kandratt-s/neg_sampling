@@ -7,7 +7,7 @@ import numpy as np
 import polars as pl
 from scipy.sparse import csr_matrix
 
-from pipeline.ranking import Ranker, RankingData, rank_users, row_items
+from pipeline.ranking import Ranker, RankingData, rank_users
 from pipeline.tools.progress import Progress
 
 
@@ -32,9 +32,13 @@ class Scores:
         count = int(mask.sum())
         metrics = {name: float(values[mask].mean()) if count else None for name, values in self.columns().items()}
         hits = {}
-        for i, k in enumerate(self.ks):
-            items = self.top[mask, :k]
-            distinct = len(np.unique(items[items >= 0]))
+        # Последняя ячейка принимает −1 из неполных топов и не входит в покрытие.
+        covered = np.zeros(self.catalog_size + 1, dtype=bool)
+        start = 0
+        for i, k in sorted(enumerate(self.ks), key=lambda pair: pair[1]):
+            covered[self.top[mask, start:k]] = True
+            start = k
+            distinct = np.count_nonzero(covered[:-1])
             coverage = distinct / self.catalog_size if self.catalog_size else 0.0
             metrics[f"Coverage@{k}"] = coverage if count else None
             hits[str(k)] = int(np.count_nonzero(self.recall[mask, i]))
@@ -70,18 +74,27 @@ def user_metrics(top: np.ndarray, relevant: csr_matrix, ks: Sequence[int]) -> tu
     ideal_dcg = np.concatenate(([0.0], np.cumsum(discounts)))
     recall = np.zeros((n, len(ks)))
     ndcg = np.zeros_like(recall)
-    for row, items in enumerate(top):
-        truth = row_items(relevant, row)
-        if not len(truth):
-            continue
-        hits = np.isin(items, truth)
-        recall[row] = hits.cumsum()[cutoffs - 1] / len(truth)
-        dcg = (hits * discounts).cumsum()[cutoffs - 1]
-        ndcg[row] = dcg / ideal_dcg[np.minimum(cutoffs, len(truth))]
+    targets = np.diff(relevant.indptr)
+    active = np.flatnonzero(targets)
+    # Не разворачиваем разреженную матрицу целей в пользователей × каталог.
+    batch = max(1, 1_000_000 // max(1, width))
+    for start in range(0, len(active), batch):
+        rows = active[start:start + batch]
+        items = top[rows]
+        matches = relevant[np.repeat(rows, width), items.ravel()]
+        hits = np.asarray(matches).reshape(items.shape) > 0
+        hits[items < 0] = False  # −1 заполняет недостающие позиции.
+        counts = targets[rows, None]
+        recall[rows] = hits.cumsum(axis=1)[:, cutoffs - 1] / counts
+        dcg = (hits * discounts).cumsum(axis=1)[:, cutoffs - 1]
+        ndcg[rows] = dcg / ideal_dcg[np.minimum(cutoffs, counts)]
     return recall, ndcg
 
 
-def ranking_metrics(rank: Ranker, data: RankingData, ks: Sequence[int], *, report: Progress) -> Scores:
-    top, index_only = rank_users(rank, data, max(ks), report)
-    recall, ndcg = user_metrics(top, data.relevant, ks)
+def ranking_metrics(
+    rank: Ranker, data: RankingData, ks: Sequence[int], *, report: Progress, dense: bool = False,
+) -> Scores:
+    top, index_only = rank_users(rank, data, max(ks), report, dense=dense)
+    with report.step(f"Расчёт Recall и NDCG · {len(data.users):,} пользователей"):
+        recall, ndcg = user_metrics(top, data.relevant, ks)
     return Scores(ks, recall, ndcg, top, index_only, data.shape[1])

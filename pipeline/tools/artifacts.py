@@ -9,6 +9,7 @@ from pipeline.datasets import Dataset
 from pipeline.models import MODELS
 from pipeline.split import PARTS
 from .files import locked
+from .progress import Progress
 
 
 OUTPUT_FILES = {f"{part}.parquet" for part in PARTS} | {f"{name}.npz" for name in MODELS}
@@ -43,7 +44,7 @@ def _publish(staged: dict[Path, Path]) -> None:
 
 
 @contextmanager
-def outputs(datasets: Sequence[Dataset]) -> Iterator[dict[Path, Path]]:
+def outputs(datasets: Sequence[Dataset], *, progress: bool = False) -> Iterator[dict[Path, Path]]:
     """Записывать результаты во временные папки до завершения всех расчётов."""
     with ExitStack() as stack:
         staged = {}
@@ -53,4 +54,7 @@ def outputs(datasets: Sequence[Dataset]) -> Iterator[dict[Path, Path]]:
             work = stack.enter_context(tempfile.TemporaryDirectory(dir=target.parent))
             staged[target] = Path(work) / "new"
         yield staged
-        _publish(staged)
+        report = Progress("Пайплайн", progress)
+        with report.step("Публикация результатов"):
+            _publish(staged)
+        report("Результаты сохранены · " + ", ".join(str(path) for path in staged))

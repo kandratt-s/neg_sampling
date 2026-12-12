@@ -18,13 +18,14 @@ class ALS(ModelInterface):
     """Ранжирование по факторам implicit ALS."""
 
     NAME = "als"
+    DENSE_SCORES = True
 
     factors: int = 64
     regularization: float = 0.01
     alpha: float = 1.0
     iterations: int = 10
     random_state: int = 42
-    num_threads: int = 8
+    num_threads: int = 4
     use_native: bool = True
     use_cg: bool = True
     calculate_training_loss: bool = False
@@ -85,6 +86,7 @@ class ALS(ModelInterface):
         warm = (users >= 0) & (np.diff(positive.indptr) > 0)
         scores = iter(self.user_factors[users[warm]] @ self.item_factors.T)
         tops = RankedBatch()
+        default = np.arange(min(k, len(self.item_factors)))
         for row, active in enumerate(warm):
             excluded = row_items(seen, row)
             if active:
@@ -94,7 +96,8 @@ class ALS(ModelInterface):
                 tied = len(top) and np.count_nonzero(values == values[top[0]]) == len(values) - len(excluded)
                 tops.add(top, tied)
             else:
-                tops.add(unseen_prefix(len(self.item_factors), excluded, k), True)
+                top = unseen_prefix(len(self.item_factors), excluded, k) if len(excluded) else default
+                tops.add(top, True)
         return tops
 
 

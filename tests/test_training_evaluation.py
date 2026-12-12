@@ -12,7 +12,8 @@ from scipy.sparse import csr_matrix
 from pipeline import evaluate, split, train
 from pipeline.metrics import ranking_metrics, user_metrics
 from pipeline.models import MODELS, ItemKNN, ModelInterface, Popularity
-from pipeline.ranking import RankingData, dense_top, row_items
+from pipeline.ranking import RankingData, dense_top, rank_users, row_items
+from pipeline.tools.progress import Progress
 from pipeline.comparison import paired_interval
 from pipeline.tools.model_inputs import prepare_fold
 from test_pipeline import CUTOFF, SCHEMA, VALIDATION, fixture_dataset
@@ -134,6 +135,21 @@ class TrainingEvaluationTest(unittest.TestCase):
         self.assertEqual(scored.call_count, 2)
         self.assertEqual(chosen["item_knn"]["neighbors"], 7)
 
+    def test_tuning_skips_fold_for_empty_validation_or_single_options(self):
+        empty = replace(self.parts, validation=self.parts.validation.clear())
+        with patch.object(train, "prepare_fold", side_effect=AssertionError):
+            self.assertEqual(train.tune(self.parts, ["popularity"]), {"popularity": {}})
+            params = train.tune(empty, ["item_knn"])
+            self.assertEqual(params["item_knn"]["neighbors"], ItemKNN().neighbors)
+
+    def test_tuning_skips_fit_when_there_is_no_choice(self):
+        no_goals = replace(self.fold.ranking, relevant=csr_matrix(self.fold.ranking.relevant.shape))
+        with (patch.object(Popularity, "prepare", side_effect=AssertionError),
+              patch.object(ItemKNN, "prepare", side_effect=AssertionError)):
+            self.assertEqual(train.select_params("popularity", self.fold), {})
+            params = train.select_params("item_knn", replace(self.fold, ranking=no_goals))
+            self.assertEqual(params["neighbors"], ItemKNN().neighbors)
+
     def test_tuning_uses_ndcg_then_first_candidate_on_tie(self):
         scores = iter((0.2, 0.8, 0.8))
 
@@ -207,6 +223,41 @@ class TrainingEvaluationTest(unittest.TestCase):
 
 
 class MetricsTest(unittest.TestCase):
+    def test_parallel_batches_preserve_row_order(self):
+        n = 701
+        empty = csr_matrix((n, 100_000))
+        users = np.arange(n)
+        data = RankingData(empty.shape, users, empty, empty, empty, 0)
+
+        def rank(batch, seen, positive, k):
+            return [np.array([user]) for user in batch]
+
+        with patch("pipeline.ranking.os.sched_getaffinity", return_value={0, 1}):
+            top, _ = rank_users(rank, data, 2, Progress("test"), dense=True)
+        np.testing.assert_array_equal(top[:, 0], users)
+        np.testing.assert_array_equal(top[:, 1], -1)
+
+    def test_popularity_matches_full_sort_with_exclusions_and_ties(self):
+        rng = np.random.default_rng(42)
+        counts = rng.integers(0, 4, size=17)
+        history = rng.random((100, len(counts))) < 0.6
+        history[0] = False
+        history[1] = True
+        seen = csr_matrix(history)
+        model = Popularity().fit(counts)
+        tops = model.rank(np.arange(len(history)), seen, seen, 5)
+        for row, excluded in enumerate(history):
+            candidates = sorted(np.flatnonzero(~excluded), key=lambda item: -counts[item])
+            self.assertEqual(tops[row].tolist(), candidates[:5])
+            self.assertEqual(tops.index_only[row], len(set(counts[candidates])) == 1)
+
+    def test_padding_does_not_match_the_last_item(self):
+        top = np.array([[0, -1], [1, -1]])
+        relevant = csr_matrix([[0, 1], [0, 1]])
+        recall, ndcg = user_metrics(top, relevant, (1, 2))
+        np.testing.assert_array_equal(recall, [[0, 0], [1, 1]])
+        np.testing.assert_array_equal(ndcg, recall)
+
     def test_short_tops_and_missing_targets(self):
         top = np.array([[2, 1, -1], [1, 2, 0], [-1, -1, -1]])
         relevant = csr_matrix([[0, 1, 0], [1, 0, 1], [0, 0, 0]])
@@ -228,6 +279,6 @@ class MetricsTest(unittest.TestCase):
         def rank(users, seen, _positive, k):
             return [dense_top(scores[user].astype(float), row_items(seen, row), k) for row, user in enumerate(users)]
 
-        result = ranking_metrics(rank, data, (1, 2, 10), report=Mock(label="test", enabled=False))
+        result = ranking_metrics(rank, data, (1, 2, 10), report=Progress("test"))
         metrics = result.summary(np.ones(2, dtype=bool))["metrics"]
         self.assertEqual([metrics[f"Coverage@{k}"] for k in (1, 2, 10)], [0.25, 0.75, 0.75])

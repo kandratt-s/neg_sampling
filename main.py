@@ -26,7 +26,7 @@ def run_dataset(
 ) -> dict[str, EvaluationReport]:
     """Пройти этапы одного датасета, обрабатывая модели по очереди."""
     reviews = download(dataset, progress=progress)
-    parts = split(transform(reviews), dataset, folder)
+    parts = split(transform(reviews, progress=progress), dataset, folder, progress=progress)
     params = tune(parts, models, progress=progress)
     test = prepare_fold(parts, "test", progress=progress)
     del parts  # Освободить таблицы событий до обучения финальных моделей.
@@ -35,7 +35,7 @@ def run_dataset(
     for name in models:
         fitted = train(name, test, progress=progress, **params[name])
         reports[name] = evaluate(fitted, test, ks=ks, progress=progress)
-        fitted.save(folder)
+        fitted.save(folder, progress=progress)
         del fitted
     return reports
 
@@ -48,7 +48,7 @@ def run_pipeline(
     datasets = select_datasets(datasets)
     models = select_models(models)
     ks = ranking_options(ks)
-    with outputs(datasets) as folders:
+    with outputs(datasets, progress=progress) as folders:
         return {
             dataset.name: run_dataset(dataset, folders[dataset.folder], models, ks, progress)
             for dataset in datasets

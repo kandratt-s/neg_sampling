@@ -10,6 +10,7 @@ from scipy.sparse import csr_matrix
 from pipeline.datasets import Dataset
 from pipeline.ranking import RankingData
 from pipeline.split import Partition, Split
+from pipeline.tools.progress import Progress
 
 
 @dataclass(frozen=True)
@@ -28,35 +29,43 @@ class Fold:
         return csr_matrix((np.ones(len(rows), dtype=np.float32), (rows, cols)), shape=shape)
 
 
-def training_corpus(frames: Sequence[pl.DataFrame], core_n: int) -> pl.LazyFrame:
-    """Отобрать товары по числу уникальных пользователей обучающего окна."""
+def training_corpus(
+    frames: Sequence[pl.DataFrame], core_n: int, threshold: float,
+) -> tuple[pl.LazyFrame, pl.DataFrame]:
+    """Пронумеровать каталог один раз и отобрать только его события."""
     events = pl.concat([frame.lazy() for frame in frames])
-    if core_n == 1:
-        return events
-    items = (
+    catalog = events.select("item_id").unique() if core_n == 1 else (
         events.group_by("item_id").agg(pl.col("user_id").n_unique().alias("users"))
-        .filter(pl.col("users") >= core_n).select("item_id").collect(engine="streaming")
+        .filter(pl.col("users") >= core_n).select("item_id")
     )
-    return events.join(items.lazy(), on="item_id", how="semi")
+    items = _number(catalog, "item")
+    train = (
+        events.join(items.lazy(), on="item_id")
+        .select("user_id", "item_idx", (pl.col("rating") >= threshold).alias("positive"))
+        .collect(engine="streaming")
+    )
+    return train.lazy(), items
 
 
-def build_axes(train: pl.LazyFrame) -> dict[str, pl.DataFrame]:
-    """Пронумеровать пользователей и товары."""
-    axes = {}
-    for name in ("user", "item"):
-        column, index = f"{name}_id", f"{name}_idx"
-        axes[name] = (train.select(column).unique().sort(column).with_row_index(index)
-                      .select(column, index).collect(engine="streaming"))
-    return axes
+def _number(ids: pl.LazyFrame, name: str) -> pl.DataFrame:
+    column, index = f"{name}_id", f"{name}_idx"
+    return (
+        ids.sort(column).with_row_index(index)
+        .select(column, index).collect(engine="streaming")
+    )
 
 
-def positive_pairs(events: pl.LazyFrame, axes: Mapping[str, pl.DataFrame], threshold: float) -> pl.DataFrame:
+def build_axes(train: pl.LazyFrame, items: pl.DataFrame) -> dict[str, pl.DataFrame]:
+    users = _number(train.select("user_id").unique(), "user")
+    return {"user": users, "item": items}
+
+
+def positive_pairs(events: pl.LazyFrame, axes: Mapping[str, pl.DataFrame]) -> pl.DataFrame:
     """Каждая положительная пара даёт ровно одну координату матрицы."""
     return (
-        events.filter(pl.col("rating") >= threshold)
-        .select("user_id", "item_id").unique()
+        events.filter("positive")
+        .select("user_id", "item_idx").unique()
         .join(axes["user"].lazy(), on="user_id")
-        .join(axes["item"].lazy(), on="item_id")
         .select("user_idx", "item_idx").collect(engine="streaming")
     )
 
@@ -73,8 +82,8 @@ def evaluation_data(
     rows = cohort.select("user_id", "row")
     history = (
         train.join(rows.lazy(), on="user_id")
-        .join(items.lazy(), on="item_id").group_by("row", "item_idx")
-        .agg(pl.col("rating").max())
+        .group_by("row", "item_idx")
+        .agg(pl.col("positive").any())
         .collect(engine="streaming")
     )
     positives = holdout.filter(pl.col("rating") >= threshold).select("user_id", "item_id").unique()
@@ -91,7 +100,7 @@ def evaluation_data(
         shape=(users.height, items.height),
         users=cohort["user_idx"].cast(pl.Int64).fill_null(-1).to_numpy(),
         seen=matrix(history),
-        positive=matrix(history.filter(pl.col("rating") >= threshold)),
+        positive=matrix(history.filter("positive")),
         relevant=matrix(relevant),
         positive_pairs=positives.height,
         user_ids=cohort["user_id"].cast(pl.String),
@@ -102,11 +111,17 @@ def prepare_fold(source: Split, partition: Partition, *, progress: bool = False)
     """Фильтр по товарам для validation видит только train. Для test добавляется validation."""
     frames, holdout = source.window(partition)
     dataset = source.dataset
-    if progress:
-        print(f"{dataset.name} · подготовка данных для {partition}", flush=True)
     threshold = dataset.rating_threshold()
-    events = training_corpus(frames, dataset.core_n)
-    axes = build_axes(events)
-    pairs = positive_pairs(events, axes, threshold)
-    ranking = evaluation_data(events, holdout, threshold, axes)
+    report = Progress(f"{dataset.name}/{partition}", progress)
+    history = sum(frame.height for frame in frames)
+    with report.step(f"[1/4] Отбор товаров по {dataset.core_n}-core · {history:,} отзывов в истории"):
+        events, items = training_corpus(frames, dataset.core_n, threshold)
+    with report.step(f"[2/4] Нумерация пользователей · в каталоге {items.height:,} товаров"):
+        axes = build_axes(events, items)
+    with report.step(f"[3/4] Положительные пары · {axes['user'].height:,} пользователей · оценка ≥ {threshold}"):
+        pairs = positive_pairs(events, axes)
+    with report.step(f"[4/4] История и цели для оценки · {holdout.height:,} отзывов в {partition}"):
+        ranking = evaluation_data(events, holdout, threshold, axes)
+    report(f"Готово · пар для обучения {pairs.height:,} · пользователей для оценки {len(ranking.users):,} "
+           f"· доступных целей {ranking.relevant.nnz:,}")
     return Fold(dataset, partition, axes, pairs, ranking)
