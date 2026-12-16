@@ -1,7 +1,6 @@
 """Категории датасета Amazon Reviews 2023."""
 
 from dataclasses import dataclass
-from datetime import datetime
 from pathlib import Path
 
 from .base import Dataset, SourceFile
@@ -19,7 +18,6 @@ def amazon_file(path: str, size: int, sha256: str) -> SourceFile:
 @dataclass(frozen=True, kw_only=True)
 class AmazonReviewsDataset(Dataset):
     root: Path = AMAZON_ROOT
-    core_n: int = 4
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -33,8 +31,6 @@ class BooksDataset(AmazonReviewsDataset):
         "raw/meta_categories/meta_Books.jsonl", 14697581022,
         "3b008960580e390874b6723d438a3df3558bc98b9547ed37c90dc1659109cec7",
     )
-    validation_start: datetime = datetime.fromisoformat("2023-08-17T02:12:29.017Z")
-    test_start: datetime = datetime.fromisoformat("2023-08-31T02:12:29.017Z")
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -48,8 +44,6 @@ class BeautyDataset(AmazonReviewsDataset):
         "raw/meta_categories/meta_Beauty_and_Personal_Care.jsonl", 2835194976,
         "c8a69eba6579f1a3a2b6d6d564846f3c59839d0c859ff180a63a97a245c3bec2",
     )
-    validation_start: datetime = datetime.fromisoformat("2023-08-16T16:30:23.621Z")
-    test_start: datetime = datetime.fromisoformat("2023-08-30T16:30:23.621Z")
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -63,5 +57,3 @@ class ToysDataset(AmazonReviewsDataset):
         "raw/meta_categories/meta_Toys_and_Games.jsonl", 2637909430,
         "caca4bc34518426d45e2924d1042923d9d3cd89eb69f4daeb0b3a9c87e278a9a",
     )
-    validation_start: datetime = datetime.fromisoformat("2023-08-16T02:18:35.517Z")
-    test_start: datetime = datetime.fromisoformat("2023-08-30T02:18:35.517Z")

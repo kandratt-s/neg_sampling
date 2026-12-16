@@ -93,8 +93,9 @@ def user_metrics(top: np.ndarray, relevant: csr_matrix, ks: Sequence[int]) -> tu
 
 def ranking_metrics(
     rank: Ranker, data: RankingData, ks: Sequence[int], *, report: Progress, dense: bool = False,
+    workers: int | None = None,
 ) -> Scores:
-    top, index_only = rank_users(rank, data, max(ks), report, dense=dense)
+    top, index_only = rank_users(rank, data, max(ks), report, dense=dense, workers=workers)
     with report.step(f"Расчёт Recall и NDCG · {len(data.users):,} пользователей"):
         recall, ndcg = user_metrics(top, data.relevant, ks)
     return Scores(ks, recall, ndcg, top, index_only, data.shape[1])

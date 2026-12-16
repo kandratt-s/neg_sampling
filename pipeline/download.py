@@ -1,6 +1,7 @@
 """Проверка и загрузка файлов датасета."""
 
 import json
+import os
 import random
 import re
 import shutil
@@ -285,4 +286,5 @@ def download(dataset: DatasetRef, *, progress: bool = False) -> Path:
     config = get_dataset(dataset)
     if config.reviews is None:
         raise ValueError(f"{config.name}: укажите источник отзывов")
-    return ensure_file(config.root, config.reviews, report=Progress(config.name, progress))
+    root = Path(os.environ.get("NEG_SAMPLING_DATA_ROOT", config.root))
+    return ensure_file(root, config.reviews, report=Progress(config.name, progress))

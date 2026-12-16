@@ -20,6 +20,7 @@ class Fold:
     axes: dict[str, pl.DataFrame]
     pairs: pl.DataFrame
     ranking: RankingData
+    settings: dict
 
     def matrix(self, *, transpose: bool = False) -> csr_matrix:
         rows, cols = (self.pairs[col].to_numpy() for col in ("user_idx", "item_idx"))
@@ -30,15 +31,11 @@ class Fold:
 
 
 def training_corpus(
-    frames: Sequence[pl.DataFrame], core_n: int, threshold: float,
+    frames: Sequence[pl.DataFrame], threshold: float,
 ) -> tuple[pl.LazyFrame, pl.DataFrame]:
-    """Пронумеровать каталог один раз и отобрать только его события."""
+    """Пронумеровать все товары, известные к началу окна оценки."""
     events = pl.concat([frame.lazy() for frame in frames])
-    catalog = events.select("item_id").unique() if core_n == 1 else (
-        events.group_by("item_id").agg(pl.col("user_id").n_unique().alias("users"))
-        .filter(pl.col("users") >= core_n).select("item_id")
-    )
-    items = _number(catalog, "item")
+    items = _number(events.select("item_id").unique(), "item")
     train = (
         events.join(items.lazy(), on="item_id")
         .select("user_id", "item_idx", (pl.col("rating") >= threshold).alias("positive"))
@@ -108,14 +105,14 @@ def evaluation_data(
 
 
 def prepare_fold(source: Split, partition: Partition, *, progress: bool = False) -> Fold:
-    """Фильтр по товарам для validation видит только train. Для test добавляется validation."""
+    """Для validation доступен только train. Для test добавляется validation."""
     frames, holdout = source.window(partition)
     dataset = source.dataset
     threshold = dataset.rating_threshold()
     report = Progress(f"{dataset.name}/{partition}", progress)
     history = sum(frame.height for frame in frames)
-    with report.step(f"[1/4] Отбор товаров по {dataset.core_n}-core · {history:,} отзывов в истории"):
-        events, items = training_corpus(frames, dataset.core_n, threshold)
+    with report.step(f"[1/4] Построение каталога · {history:,} отзывов в истории"):
+        events, items = training_corpus(frames, threshold)
     with report.step(f"[2/4] Нумерация пользователей · в каталоге {items.height:,} товаров"):
         axes = build_axes(events, items)
     with report.step(f"[3/4] Положительные пары · {axes['user'].height:,} пользователей · оценка ≥ {threshold}"):
@@ -124,4 +121,4 @@ def prepare_fold(source: Split, partition: Partition, *, progress: bool = False)
         ranking = evaluation_data(events, holdout, threshold, axes)
     report(f"Готово · пар для обучения {pairs.height:,} · пользователей для оценки {len(ranking.users):,} "
            f"· доступных целей {ranking.relevant.nnz:,}")
-    return Fold(dataset, partition, axes, pairs, ranking)
+    return Fold(dataset, partition, axes, pairs, ranking, source.settings)

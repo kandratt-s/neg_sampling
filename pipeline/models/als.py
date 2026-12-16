@@ -18,6 +18,7 @@ class ALS(ModelInterface):
     """Ранжирование по факторам implicit ALS."""
 
     NAME = "als"
+    RANKING_THREADS = 8
     DENSE_SCORES = True
 
     factors: int = 64
@@ -42,7 +43,7 @@ class ALS(ModelInterface):
         n_users, n_items = interactions.shape
         if not interactions.nnz:
             self.user_factors = np.zeros((n_users, self.factors), dtype=np.float32)
-            self.item_factors = np.zeros((n_items, self.factors), dtype=np.float32)
+            self.item_factors = np.zeros((n_items, self.factors), dtype=np.float32, order="F")
             return self
 
         active_users = np.diff(interactions.indptr) > 0
@@ -55,7 +56,8 @@ class ALS(ModelInterface):
 
         model = self._fit_active(interactions, report or Progress("ALS"))
         self.user_factors = _restore_rows(model.user_factors, active_users)
-        self.item_factors = _restore_rows(model.item_factors, active_items)
+        # Столбцы храним подряд, чтобы item_factors.T был непрерывным без копии в каждом батче.
+        self.item_factors = _restore_rows(model.item_factors, active_items, order="F")
         return self
 
     def _fit_active(self, interactions: csr_matrix, report: Progress):
@@ -80,7 +82,7 @@ class ALS(ModelInterface):
 
     def load_state_dict(self, state: dict[str, np.ndarray]) -> None:
         self.user_factors = state["user_factors"]
-        self.item_factors = state["item_factors"]
+        self.item_factors = np.asfortranarray(state["item_factors"])
 
     def rank(self, users, seen, positive, k):
         warm = (users >= 0) & (np.diff(positive.indptr) > 0)
@@ -93,7 +95,8 @@ class ALS(ModelInterface):
                 values = next(scores)
                 top = dense_top(values, excluded, k)
                 # dense_top уже заменил просмотренные оценки на -inf.
-                tied = len(top) and np.count_nonzero(values == values[top[0]]) == len(values) - len(excluded)
+                tied = (len(top) and values[top[0]] == values[top[-1]]
+                        and np.count_nonzero(values == values[top[0]]) == len(values) - len(excluded))
                 tops.add(top, tied)
             else:
                 top = unseen_prefix(len(self.item_factors), excluded, k) if len(excluded) else default
@@ -101,10 +104,10 @@ class ALS(ModelInterface):
         return tops
 
 
-def _restore_rows(factors: np.ndarray, active: np.ndarray) -> np.ndarray:
+def _restore_rows(factors: np.ndarray, active: np.ndarray, *, order: str = "C") -> np.ndarray:
     """У пользователей и товаров без положительной истории факторы нулевые."""
     if active.all():
-        return factors
-    restored = np.zeros((len(active), factors.shape[1]), dtype=factors.dtype)
+        return np.asarray(factors, order=order)
+    restored = np.zeros((len(active), factors.shape[1]), dtype=factors.dtype, order=order)
     restored[active] = factors
     return restored

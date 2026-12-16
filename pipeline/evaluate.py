@@ -1,4 +1,4 @@
-"""Оценка на полном каталоге. Метрики и персональные результаты остаются в памяти."""
+"""Оценка на полном каталоге. Персональные результаты остаются в памяти."""
 
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -31,7 +31,9 @@ def evaluate(
     data = fold.ranking
     report = Progress(f"{fold.dataset.name}/{source.model.NAME}/{fold.partition}", progress)
     started = perf_counter()
-    scores = ranking_metrics(source.model.rank, data, ks, report=report, dense=source.model.DENSE_SCORES)
+    model = source.model
+    scores = ranking_metrics(model.rank, data, ks, report=report,
+                             dense=model.DENSE_SCORES, workers=model.RANKING_THREADS)
     warm = np.diff(data.positive.indptr) > 0
     targets = np.diff(data.relevant.indptr)
     with report.step("Покрытие каталога и метрики по группам"):

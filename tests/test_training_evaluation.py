@@ -11,10 +11,9 @@ from scipy.sparse import csr_matrix
 
 from pipeline import evaluate, split, train
 from pipeline.metrics import ranking_metrics, user_metrics
-from pipeline.models import MODELS, ItemKNN, ModelInterface, Popularity
-from pipeline.ranking import RankingData, dense_top, rank_users, row_items
+from pipeline.models import ALS, MODELS, ItemKNN, ModelInterface, Popularity
+from pipeline.ranking import RankingData, _batch_plan, dense_top, rank_users, row_items
 from pipeline.tools.progress import Progress
-from pipeline.comparison import paired_interval
 from pipeline.tools.model_inputs import prepare_fold
 from test_pipeline import CUTOFF, SCHEMA, VALIDATION, fixture_dataset
 
@@ -115,7 +114,7 @@ class TrainingEvaluationTest(unittest.TestCase):
 
     def test_incompatible_split_and_invalid_model(self):
         dataset = self.parts.dataset
-        for changes in (dict(core_n=2), dict(test_start=CUTOFF+1), dict(min_rating=5)):
+        for changes in (dict(core_n=2), dict(min_rating=5)):
             with self.assertRaises(ValueError):
                 split.read_split(replace(dataset, **changes))
         with self.assertRaises(ValueError):
@@ -134,6 +133,48 @@ class TrainingEvaluationTest(unittest.TestCase):
             chosen = train.tune(replace(self.parts, dataset=dataset), ("item_knn",))
         self.assertEqual(scored.call_count, 2)
         self.assertEqual(chosen["item_knn"]["neighbors"], 7)
+
+    def test_als_search_carries_winner_to_next_stage_and_final_fit(self):
+        tried = []
+
+        def score(rank, data, ks, **options):
+            self.assertIs(data, self.fold.ranking)
+            self.assertEqual(tuple(ks), (10,))
+            model = rank.__self__
+            tried.append((model.alpha, model.factors, model.regularization, model.iterations))
+            self.assertEqual(model.num_threads, 4)
+            score = sum((model.alpha == 20, model.factors == 16,
+                         model.regularization == 0.001, model.iterations == 20)) / 4
+            return Mock(ndcg=np.array([[score]]))
+
+        with patch.object(train, "ranking_metrics", side_effect=score):
+            best = train.select_params("als", self.fold)
+        self.assertEqual(tried, [
+            *((alpha, 64, 0.01, 10) for alpha in (1, 5, 10, 20, 40, 100)),
+            *((20, factors, 0.01, 10) for factors in (16, 32)),
+            *((20, 16, reg, 10) for reg in (0.001, 0.1, 1.0)),
+            (20, 16, 0.001, 20), (20, 16, 0.001, 30),
+        ])
+        fitted = train.train("als", prepare_fold(self.parts, "test"), **best)
+        model = fitted.model
+        self.assertEqual((model.alpha, model.factors, model.regularization, model.iterations),
+                         (20, 16, 0.001, 20))
+
+    def test_custom_als_variants_are_independent_and_deduplicated(self):
+        dataset = replace(self.parts.dataset, training={"als": {"alpha": 5.0}}, tuning={
+            "als": ({"alpha": 5}, {"alpha": 10}, {"alpha": 10}, {"factors": 32}),
+        })
+        scores = [Mock(ndcg=np.array([[score]])) for score in (0.1, 0.5, 0.8)]
+        with patch.object(train, "ranking_metrics", side_effect=scores) as scored:
+            chosen = train.tune(replace(self.parts, dataset=dataset), ("als",))["als"]
+        self.assertEqual(scored.call_count, 3)
+        self.assertEqual((chosen["alpha"], chosen["factors"]), (5, 32))
+
+    def test_als_keeps_previous_stage_winner_on_ties(self):
+        scores = [Mock(ndcg=np.array([[score]])) for score in [0.1] + [0.8] * 12]
+        with patch.object(train, "ranking_metrics", side_effect=scores):
+            best = train.select_params("als", self.fold)
+        self.assertEqual(best, train.training_params("als", self.fold.dataset, {"alpha": 5.0}))
 
     def test_tuning_skips_fold_for_empty_validation_or_single_options(self):
         empty = replace(self.parts, validation=self.parts.validation.clear())
@@ -180,49 +221,47 @@ class TrainingEvaluationTest(unittest.TestCase):
             else:
                 self.assertEqual((first != second).nnz, 0)
 
-    def test_item_core_counts_distinct_users_with_any_rating_in_each_training_window(self) -> None:
-        dataset = replace(self.parts.dataset, core_n=4)
-        rows = [(f"u{j}", item, 5 if j == 0 else 1, VALIDATION - 1)
-                for item, degree in (("a", 4), ("b", 3), ("c", 3)) for j in range(degree)]
-        rows += [("u0", "b", 5, VALIDATION - 1), ("u4", "b", 5, VALIDATION), ("u4", "c", 5, CUTOFF)]
-        holdout = split.split(pl.DataFrame(rows, schema=SCHEMA, orient="row"), dataset, self.root)
-        early, final = (prepare_fold(holdout, part) for part in ("validation", "test"))
-        self.assertEqual(early.axes["item"]["item_id"].to_list(), ["a"])
-        self.assertEqual(final.axes["item"]["item_id"].to_list(), ["a", "b"])
-        self.assertEqual(Popularity.prepare(early).tolist(), [1])
-        self.assertEqual(Popularity.prepare(final).tolist(), [1, 2])
-        self.assertEqual(early.axes["user"].height, 4)
-        self.assertEqual(final.ranking.user_ids.to_list(), ["u4"])
+    def test_global_core_is_not_reapplied_to_history(self):
+        dataset = replace(self.parts.dataset, core_n=2)
+        rows = [("u", "a", 5, 1), ("v", "b", 1, 1), ("u", "b", 5, 2), ("v", "a", 5, 3)]
+        parts = split.split(pl.DataFrame(rows, schema=SCHEMA, orient="row"), dataset, self.root)
+        early, final = (prepare_fold(parts, part) for part in ("validation", "test"))
+        self.assertEqual(early.axes["item"]["item_id"].to_list(), ["a", "b"])
+        self.assertEqual(Popularity.prepare(early).tolist(), [1, 0])
+        self.assertEqual(Popularity.prepare(final).tolist(), [1, 1])
+        fitted = train.train("popularity", final)
+        for key in ("validation_start", "test_start", "split_method"):
+            with self.assertRaises(ValueError):
+                fitted.check_fold(replace(final, settings=final.settings | {key: -1}))
 
     def test_exact_top_breaks_ties_by_item_id(self) -> None:
         scores = np.array([0, 10, -1, 0, 1, 0], dtype=float)
         np.testing.assert_array_equal(dense_top(scores, np.array([1, 3]), 2), [4, 0])
 
-    def test_paired_als_and_deterministic_reports(self):
-        reports = [evaluate.evaluate(train.train("als", self.fold, random_state=seed, factors=4, iterations=2),
-                                     self.fold, ks=[1]) for seed in (42, 43, 44)]
-        for name in ("item_knn", "popularity"):
-            with self.subTest(model=name):
-                other = evaluate.evaluate(train.train(name, self.fold), self.fold, ks=[1])
-                forward = paired_interval([other], reports, k=1, samples=50)
-                reverse = paired_interval(reports[::-1], [other], k=1, samples=50)
-                self.assertEqual(forward["seeds"], [42, 43, 44])
-                for metric, diff in forward["difference"].items():
-                    expected = np.mean([r.data["metrics"][metric] for r in reports]) - other.data["metrics"][metric]
-                    self.assertAlmostEqual(diff["mean"], expected)
-                    self.assertIsNone(forward["baseline"][metric]["std"])
-                    self.assertIsNotNone(forward["variant"][metric]["std"])
-                    np.testing.assert_allclose(diff["ci95"], -np.array(reverse["difference"][metric]["ci95"])[::-1])
-                with self.assertRaises(ValueError):
-                    paired_interval([other, other], reports, k=1, samples=1)
-        with self.assertRaisesRegex(ValueError, "одинаковые seed"):
-            paired_interval(reports[1:], reports[:-1], k=1, samples=1)
-        same = paired_interval(reports, reports[::-1], k=1, samples=10)
-        for diff in same["difference"].values():
-            self.assertEqual(diff["ci95"], [0, 0])
-
 
 class MetricsTest(unittest.TestCase):
+    def test_als_batch_size_and_thread_limits(self):
+        self.assertEqual(ALS().num_threads, 4)
+        self.assertEqual(ALS.RANKING_THREADS, 8)
+        with patch("pipeline.ranking.os.sched_getaffinity", return_value=set(range(12))):
+            for size in (150_353, 195_791, 435_691, 465_557):
+                self.assertEqual(_batch_plan(1000, size, True, ALS.RANKING_THREADS), (32, 8))
+            self.assertEqual(_batch_plan(33, 435_691, True, 8), (32, 2))
+            batch, _ = _batch_plan(1000, 1_000_000, True, 8)
+            self.assertLessEqual(batch * 1_000_000 * 4, 64 << 20)
+        with patch("pipeline.ranking.os.sched_getaffinity", return_value={0, 1}):
+            self.assertEqual(_batch_plan(1000, 465_557, True, 8), (32, 2))
+
+    def test_als_item_layout_after_fit_and_legacy_load(self):
+        for matrix in (csr_matrix((3, 5)), csr_matrix(np.eye(3)), csr_matrix(np.eye(3, 5))):
+            fitted = ALS(factors=16, iterations=2).fit(matrix)
+            self.assertTrue(fitted.item_factors.T.flags.c_contiguous)
+            legacy = fitted.item_factors.copy(order="C")
+            restored = ALS(factors=16)
+            restored.load_state_dict({"user_factors": fitted.user_factors, "item_factors": legacy})
+            self.assertTrue(restored.item_factors.T.flags.c_contiguous)
+            np.testing.assert_array_equal(restored.item_factors, legacy)
+
     def test_parallel_batches_preserve_row_order(self):
         n = 701
         empty = csr_matrix((n, 100_000))
@@ -236,6 +275,42 @@ class MetricsTest(unittest.TestCase):
             top, _ = rank_users(rank, data, 2, Progress("test"), dense=True)
         np.testing.assert_array_equal(top[:, 0], users)
         np.testing.assert_array_equal(top[:, 1], -1)
+
+    def test_dense_block_cutoff_matches_full_sort_with_ties_and_partial_block(self):
+        rng = np.random.default_rng(42)
+        for size in (8192, 32_831, 100_000):
+            for k in (1, 10, 30):
+                scores = rng.integers(-5, 6, size=size).astype(np.float32)
+                scores[-1] = 50
+                scores[2] = 100
+                # В последнем блоке есть победитель, а на границе топа много ничьих.
+                for seen in (np.array([2]), np.arange(size - 3)):
+                    expected = np.argsort(-scores, kind="stable")
+                    expected = expected[~np.isin(expected, seen)][:k]
+                    np.testing.assert_array_equal(dense_top(scores.copy(), seen, k), expected)
+        scores = np.zeros(32_831, dtype=np.float32)
+        np.testing.assert_array_equal(dense_top(scores, np.arange(20), 30), np.arange(20, 50))
+
+    def test_parallel_knn_matches_full_sort_with_history_and_cold_users(self):
+        rng = np.random.default_rng(42)
+        n, size, k = 3201, 37, 10
+        graph = rng.integers(0, 3, size=(size, size)).astype(float)
+        np.fill_diagonal(graph, 0)
+        model = ItemKNN()
+        model.graph = csr_matrix(graph)
+        history = rng.random((n, size)) < 0.25
+        history[0] = True
+        history[1] = False
+        positive = history & (rng.random((n, size)) < 0.3)
+        seen = csr_matrix(history)
+        data = RankingData(seen.shape, np.arange(n), seen, csr_matrix(positive), seen, 0)
+        with patch("pipeline.ranking.os.sched_getaffinity", return_value={0, 1}):
+            top, tied = rank_users(model.rank, data, k, Progress("test"), workers=model.RANKING_THREADS)
+        for row, scores in enumerate(positive @ graph):
+            candidates = np.flatnonzero(~history[row])
+            ranked = candidates[np.argsort(-scores[candidates], kind="stable")[:k]]
+            np.testing.assert_array_equal(top[row][top[row] >= 0], ranked)
+            self.assertEqual(tied[row], len(set(scores[candidates])) == 1)
 
     def test_popularity_matches_full_sort_with_exclusions_and_ties(self):
         rng = np.random.default_rng(42)

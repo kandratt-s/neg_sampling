@@ -27,6 +27,5 @@ def select_datasets(datasets: Iterable[Dataset] | Dataset) -> tuple[Dataset, ...
     if len({d.name for d in selected}) != len(selected):
         raise ValueError("Имена датасетов не должны повторяться")
     for dataset in selected:
-        dataset.split_boundaries()
         dataset.rating_threshold()
     return selected

@@ -2,7 +2,6 @@
 
 import sys
 from collections.abc import Iterable
-from pathlib import Path
 
 from pipeline.datasets import BeautyDataset, BooksDataset, Dataset, ToysDataset, select_datasets
 from pipeline.download import download
@@ -22,37 +21,35 @@ KS = DEFAULT_KS
 
 
 def run_dataset(
-    dataset: Dataset, folder: Path, models: tuple[str, ...], ks: list[int], progress: bool,
+    dataset: Dataset, models: tuple[str, ...], ks: list[int], progress: bool,
 ) -> dict[str, EvaluationReport]:
     """Пройти этапы одного датасета, обрабатывая модели по очереди."""
     reviews = download(dataset, progress=progress)
-    parts = split(transform(reviews, progress=progress), dataset, folder, progress=progress)
-    params = tune(parts, models, progress=progress)
-    test = prepare_fold(parts, "test", progress=progress)
-    del parts  # Освободить таблицы событий до обучения финальных моделей.
+    with outputs(dataset, progress=progress) as files:
+        parts = split(transform(reviews, progress=progress), dataset, files.folder, progress=progress)
+        params = tune(parts, models, progress=progress, record=files.record)
+        test = prepare_fold(parts, "test", progress=progress)
+        del parts
 
-    reports = {}
-    for name in models:
-        fitted = train(name, test, progress=progress, **params[name])
-        reports[name] = evaluate(fitted, test, ks=ks, progress=progress)
-        fitted.save(folder, progress=progress)
-        del fitted
-    return reports
+        reports = {}
+        for name in models:
+            fitted = train(name, test, progress=progress, **params[name])
+            files.save_model(fitted)
+            reports[name] = evaluate(fitted, test, ks=ks, progress=progress)
+            files.record(reports[name].data)
+            del fitted
+        return reports
 
 
 def run_pipeline(
     datasets: Iterable[Dataset] | Dataset, models: Iterable[str] = MODELS, *,
     ks: Iterable[int] = KS, progress: bool = False,
 ) -> dict[str, dict[str, EvaluationReport]]:
-    """Проверить настройки и опубликовать результаты всех датасетов вместе."""
+    """Проверить настройки и последовательно обработать категории."""
     datasets = select_datasets(datasets)
     models = select_models(models)
     ks = ranking_options(ks)
-    with outputs(datasets, progress=progress) as folders:
-        return {
-            dataset.name: run_dataset(dataset, folders[dataset.folder], models, ks, progress)
-            for dataset in datasets
-        }
+    return {dataset.name: run_dataset(dataset, models, ks, progress) for dataset in datasets}
 
 
 def main() -> None:

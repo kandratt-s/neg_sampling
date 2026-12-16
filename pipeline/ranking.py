@@ -74,7 +74,21 @@ def dense_top(scores: np.ndarray, seen: ItemIndices, k: int) -> ItemIndices:
     if k == 0:
         return np.empty(0, dtype=np.intp)
     scores[seen] = -np.inf
-    boundary = np.partition(scores, len(scores) - k)[-k]
+    # K-й максимум блоков — нижняя граница K-й оценки по всему каталогу.
+    # Сохраняем все равные границе элементы, в том числе из последнего неполного блока.
+    block_size = 512
+    n_blocks = len(scores) // block_size
+    if n_blocks >= max(16, 2 * k):
+        blocks = scores[:n_blocks * block_size].reshape(n_blocks, block_size)
+        maxima = blocks.max(axis=1)
+        cutoff = np.partition(maxima, -k)[-k]
+        candidates = np.flatnonzero(scores >= cutoff)
+        return candidates[_top_indices(scores[candidates], k)]
+    return _top_indices(scores, k)
+
+
+def _top_indices(scores: np.ndarray, k: int) -> ItemIndices:
+    boundary = np.partition(scores, -k)[-k]
     better = np.flatnonzero(scores > boundary)
     ties = np.flatnonzero(scores == boundary)[:k - len(better)]
     top = np.concatenate((better, ties))
@@ -91,6 +105,7 @@ def ranking_options(ks: Iterable[int]) -> list[int]:
 
 def rank_users(
     rank: Ranker, data: RankingData, k: int, report: Progress, *, dense: bool = False,
+    workers: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Ранжировать батчами в порядке строк. Индекс −1 заполняет неполные топы."""
     n = len(data.users)
@@ -102,7 +117,8 @@ def rank_users(
         report("ранжирование — 0/0 пользователей")
         return items, index_only
 
-    batch, workers = _batch_plan(n, catalog, dense)
+    batch, workers = _batch_plan(n, catalog, dense, workers)
+    report(f"Ранжирование · пользователей {n:,} · товаров {catalog:,} · потоков {workers} · батч {batch}")
     starts = range(0, n, batch)
 
     def recommend(start: int):
@@ -119,14 +135,19 @@ def rank_users(
     return items, index_only
 
 
-def _batch_plan(users: int, catalog: int, dense: bool) -> tuple[int, int]:
-    if not dense:
-        return 1024, 1
-    # Для плотных оценок ALS оставляем около 16 МиБ на поток.
-    batch = max(1, min(256, (16 << 20) // (4 * max(1, catalog))))
-    # На маленьких каталогах время уходит на передачу коротких задач между потоками.
-    workers = min(8, len(os.sched_getaffinity(0)), 1 + catalog // 25_000)
-    return batch, min(workers, (users + batch - 1) // batch)
+def _batch_plan(users: int, catalog: int, dense: bool, workers: int | None = None) -> tuple[int, int]:
+    if workers is None:
+        workers = 8 if dense else 1
+    if type(workers) is not int or workers < 1:
+        raise ValueError("Число потоков ранжирования должно быть положительным целым")
+    batch = 1024
+    if dense:
+        # На Books 32 строки float32 занимают до 57 МиБ. Для более крупных каталогов уменьшаем батч.
+        batch = max(1, min(32, (64 << 20) // (4 * max(1, catalog))))
+        if catalog < 25_000:
+            workers = 1
+    cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
+    return batch, min(workers, cpus, (users + batch - 1) // batch)
 
 
 def _rank_batches(recommend, starts: range, workers: int, dense: bool):

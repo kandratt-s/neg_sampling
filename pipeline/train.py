@@ -1,7 +1,7 @@
 """Подбор на validation, переобучение и сохранение итоговых весов."""
 
 import json
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, fields
 from pathlib import Path
 from time import perf_counter
@@ -18,8 +18,13 @@ from pipeline.tools.progress import Progress
 
 
 DEFAULT_TUNING = {
-    "als": ({"factors": 32}, {"regularization": 0.1}),
-    "item_knn": ({"neighbors": 10}, {"neighbors": 40}),
+    "als": {
+        "alpha": (1.0, 5.0, 10.0, 20.0, 40.0, 100.0),
+        "factors": (16, 32, 64),
+        "regularization": (0.001, 0.01, 0.1, 1.0),
+        "iterations": (10, 20, 30),
+    },
+    "item_knn": {"neighbors": (10, 40)},
 }
 
 
@@ -30,7 +35,7 @@ class TrainedModel:
 
     def check_fold(self, fold: Fold) -> None:
         """Проверить совместимость обученной модели с данными для оценки."""
-        settings = protocol(fold.dataset) | {"partition": fold.partition}
+        settings = fold.settings | {"partition": fold.partition}
         if any(self.metadata.get(k) != v for k, v in settings.items()):
             raise ValueError("Разбиение, фильтр или порог не соответствует обученной модели")
         shape = fold.ranking.shape
@@ -71,62 +76,105 @@ def training_params(model: str, dataset: Dataset, overrides: dict[str, Any]) -> 
     return params
 
 
-def _candidates(name: str, dataset: Dataset) -> list[dict]:
-    """Начать с базовой конфигурации и убрать повторяющиеся варианты."""
-    variants = [training_params(name, dataset, {})]
-    grid = dataset.tuning.get(name, DEFAULT_TUNING.get(name, ()))
+@dataclass(frozen=True)
+class _Search:
+    base: dict
+    stages: dict[str, list[dict]]
+
+
+def _search(name: str, dataset: Dataset) -> _Search:
+    """По умолчанию меняем по одному параметру. Явные варианты сравниваем за один этап."""
+    base = training_params(name, dataset, {})
+    if name not in dataset.tuning:
+        stages = {
+            key: [{key: value} for value in options if value != base[key]]
+            for key, options in DEFAULT_TUNING.get(name, {}).items()
+        }
+        return _Search(base, stages)
+
+    grid = dataset.tuning[name]
     if not isinstance(grid, (list, tuple)) or any(not isinstance(entry, dict) for entry in grid):
         raise ValueError(f"{dataset.name}: tuning[{name!r}] должен быть последовательностью словарей")
+    variants = []
     for candidate in grid:
         params = training_params(name, dataset, candidate)
-        if params not in variants:
-            variants.append(params)
-    return variants
+        changes = {key: value for key, value in params.items() if value != base[key]}
+        if changes and changes not in variants:
+            variants.append(changes)
+    return _Search(base, {"варианты датасета": variants} if variants else {})
 
 
-def tune(parts: Split, models: Iterable[str], *, progress: bool = False) -> dict[str, dict]:
+def tune(
+    parts: Split, models: Iterable[str], *, progress: bool = False, record: Callable[[dict], None] | None = None,
+) -> dict[str, dict]:
     """Подобрать параметры всех моделей на одном разбиении validation."""
-    grids = {name: _candidates(name, parts.dataset) for name in models}
-    if parts.validation.is_empty() or all(len(grid) == 1 for grid in grids.values()):
+    searches = {name: _search(name, parts.dataset) for name in models}
+    if parts.validation.is_empty() or not any(plan.stages for plan in searches.values()):
         reason = "validation пуста" if parts.validation.is_empty() else "по одному варианту параметров"
         Progress(parts.dataset.name, progress)(f"Подбор пропущен · {reason}")
-        return {name: grid[0] for name, grid in grids.items()}
+        return {name: plan.base for name, plan in searches.items()}
     validation = prepare_fold(parts, "validation", progress=progress)
-    return {name: _best_params(name, grid, validation, progress) for name, grid in grids.items()}
+    return {name: _best_params(name, plan, validation, progress, record) for name, plan in searches.items()}
 
 
 def select_params(name: str, fold: Fold, *, progress: bool = False) -> dict:
     """Проверить базовую конфигурацию первой. При ничьей или пустой validation оставить первую."""
     if fold.partition != "validation":
         raise ValueError("Подбор параметров допускается только на validation")
-    return _best_params(name, _candidates(name, fold.dataset), fold, progress)
+    return _best_params(name, _search(name, fold.dataset), fold, progress)
 
 
-def _best_params(name: str, variants: list[dict], fold: Fold, progress: bool) -> dict:
+def _best_params(
+    name: str, plan: _Search, fold: Fold, progress: bool, record: Callable[[dict], None] | None = None,
+) -> dict:
     report = Progress(f"{fold.dataset.name}/{name}/validation", progress)
-    if len(variants) == 1 or not fold.ranking.relevant.nnz:
-        reason = "один вариант параметров" if len(variants) == 1 else "нет доступных целей"
+    if not plan.stages or not fold.ranking.relevant.nnz:
+        reason = "один вариант параметров" if not plan.stages else "нет доступных целей"
         report(f"Подбор пропущен · {reason}")
-        return variants[0]
+        return plan.base
 
     cls = MODELS[name]
     with report.step("Подготовка входных данных модели"):
         values = cls.prepare(fold)
-    varying = [key for key in variants[0] if any(v[key] != variants[0][key] for v in variants)]
+    total = 1 + sum(map(len, plan.stages.values()))
+    varying = sorted({key for stage in plan.stages.values() for changes in stage for key in changes})
 
-    def ndcg_at_ten(i: int) -> float:
-        params = variants[i]
-        label = f"Вариант {i + 1}/{len(variants)}"
-        report(f"{label} · " + ", ".join(f"{key}={params[key]}" for key in varying))
+    def describe(params: dict) -> str:
+        return ", ".join(f"{key}={params[key]}" for key in varying)
+
+    def ndcg_at_ten(params: dict, number: int) -> float:
+        label = f"Вариант {number}/{total}"
+        report(f"{label} · {describe(params)}")
+        started = perf_counter()
         model = cls(**params).fit(values, report)
-        scores = ranking_metrics(model.rank, fold.ranking, (10,), report=report, dense=model.DENSE_SCORES)
+        trained = perf_counter()
+        scores = ranking_metrics(model.rank, fold.ranking, (10,), report=report,
+                                 dense=model.DENSE_SCORES, workers=model.RANKING_THREADS)
         score = float(scores.ndcg.mean())
+        if record:
+            record({
+                **fold.settings, "partition": "validation", "model": name, "trial": number,
+                "training": params, "training_seconds": trained - started, "ranking_seconds": perf_counter() - trained,
+                "users_evaluated": len(fold.ranking.users), "items_in_catalog": fold.ranking.shape[1],
+                "k": [10], "metrics": {"NDCG@10": score},
+            })
         report(f"{label} · NDCG@10 = {score:.6f}")
         return score
 
-    best = max(range(len(variants)), key=ndcg_at_ten)
-    report(f"Выбран вариант {best + 1}/{len(variants)}")
-    return variants[best]
+    best = plan.base
+    number = best_number = 1
+    best_score = ndcg_at_ten(best, number)
+    for step, (label, variants) in enumerate(plan.stages.items(), 1):
+        report(f"Этап {step}/{len(plan.stages)} · {label}")
+        start = best
+        for changes in variants:
+            number += 1
+            params = start | changes
+            score = ndcg_at_ten(params, number)
+            if score > best_score:
+                best, best_score, best_number = params, score, number
+        report(f"Лучший вариант {best_number}/{total} · {describe(best)} · NDCG@10 = {best_score:.6f}")
+    return best
 
 
 def train(name: str, fold: Fold, *, progress: bool = False, **overrides: Any) -> TrainedModel:
@@ -141,7 +189,7 @@ def train(name: str, fold: Fold, *, progress: bool = False, **overrides: Any) ->
     started = perf_counter()
     model = cls(**params).fit(values, report)
     return TrainedModel(model, {
-        **protocol(fold.dataset), "model": name, "partition": fold.partition,
+        **fold.settings, "model": name, "partition": fold.partition,
         "training": params, "training_seconds": perf_counter() - started,
         "shape": list(fold.ranking.shape),
     })

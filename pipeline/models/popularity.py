@@ -46,14 +46,18 @@ class Popularity(ModelInterface):
         tops = RankedBatch()
         default = self.order[:k]
         tied = len(default) and self.counts[default[0]] == self.counts[self.order[-1]]
-        for row in range(len(users)):
+        tops.extend([default] * len(users))
+        tops.index_only = [bool(tied)] * len(users)
+        # Только исключения из топа или последнего товара могут изменить выдачу
+        # либо признак равенства всех доступных оценок.
+        affected = np.isin(seen.indices, np.append(default, self.order[-1:]))
+        rows = np.searchsorted(seen.indptr[1:], np.flatnonzero(affected), side="right")
+        for row in np.unique(rows):
             excluded = row_items(seen, row)
-            if not len(excluded):
-                tops.add(default, tied)
-                continue
             prefix = self.order[:k + len(excluded)]
             top = prefix[unseen_mask(prefix, excluded)][:k]
             tail = self.order[-len(excluded) - 1:]
             last = tail[unseen_mask(tail, excluded)]
-            tops.add(top, len(top) and self.counts[top[0]] == self.counts[last[-1]])
+            tops[row] = top
+            tops.index_only[row] = bool(len(top) and self.counts[top[0]] == self.counts[last[-1]])
         return tops

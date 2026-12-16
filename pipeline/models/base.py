@@ -11,6 +11,7 @@ from pipeline.tools.model_inputs import Fold
 class ModelInterface(ABC):
     NAME: ClassVar[str]
     DENSE_SCORES: ClassVar[bool] = False
+    RANKING_THREADS: ClassVar[int] = 1
 
     @staticmethod
     @abstractmethod

@@ -8,7 +8,6 @@ from collections import Counter
 from collections.abc import Iterable
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
-from datetime import datetime
 from io import BytesIO, StringIO
 from itertools import islice
 from pathlib import Path
@@ -37,7 +36,7 @@ VALIDATION = CUTOFF - 2
 SCHEMA = {"user_id": pl.String, "item_id": pl.String, "rating": pl.Float64, "timestamp": pl.Int64}
 TRAIN = [("a", "x", 4, VALIDATION - 1), ("a", "x", 4, VALIDATION - 1),
          ("a", "y", 1, VALIDATION - 1), ("b", "x", 5, VALIDATION - 2), ("b", "z", 2, VALIDATION - 2)]
-TEST = [("cold-user", "cold-item", 1, CUTOFF), ("b", "x", 5, CUTOFF + 1)]
+TEST = [("cold-user", "cold-item", 1, CUTOFF), ("b", "x", 5, CUTOFF)]
 INVALID = [("", "y", 4, CUTOFF), ("a", None, 4, CUTOFF), ("b", "", 4, CUTOFF),
            ("a", "y", 0, CUTOFF), ("a", "y", 6, CUTOFF), ("a", "y", 4, None)]
 
@@ -52,7 +51,7 @@ def source_file(source: Path, path: str) -> SourceFile:
 
 
 def fixture_dataset(name: str, root: Path, **options) -> Dataset:
-    params = {"validation_start": VALIDATION, "test_start": CUTOFF} | options
+    params = {"core_n": 1} | options
     return Dataset(name=name, root=root, **params)
 
 
@@ -294,7 +293,7 @@ class PipelineTest(unittest.TestCase):
         for dataset in datasets:
             self.assertEqual({p.name for p in dataset.folder.iterdir()},
                              {"train.parquet", "validation.parquet", "test.parquet",
-                              "als.npz", "popularity.npz", "item_knn.npz"})
+                              "als.npz", "popularity.npz", "item_knn.npz", "metrics.jsonl"})
             for name in MODELS:
                 fitted = train.read_model(dataset.folder / f"{name}.npz", dataset)
                 self.assertEqual(fitted.metadata["partition"], "test")
@@ -305,7 +304,7 @@ class PipelineTest(unittest.TestCase):
               self.assertRaisesRegex(SystemExit, "без аргументов")):
             runpy.run_path(str(PROJECT / "main.py"), run_name="__main__")
 
-    def test_only_three_parts_and_final_weights_are_written(self):
+    def test_three_parts_final_weights_and_jsonl_are_written(self):
         validation = [("a", "z", 5, VALIDATION)]
         self.origin.write_bytes(payload(TRAIN + validation + TEST + INVALID))
         dataset = replace(self.dataset, reviews=source_file(self.origin, self.reviews.path))
@@ -317,13 +316,19 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual([save.call_count, core.call_count, axes.call_count, targets.call_count], [3, 2, 2, 2])
         self.assertEqual(set(results), {"als", "item_knn", "popularity"})
         files = {self.raw} | {self.dataset.folder / filename for filename in (
-            "train.parquet", "validation.parquet", "test.parquet", "als.npz", "item_knn.npz", "popularity.npz")}
+            "train.parquet", "validation.parquet", "test.parquet", "als.npz", "item_knn.npz", "popularity.npz", "metrics.jsonl")}
         self.assertEqual({p for p in self.root.rglob("*") if p.is_file() or p.is_symlink()}, files)
         self.assertEqual({p.name for p in self.root.iterdir()}, {"raw", "artifacts"})
         for part, expected in zip(split.PARTS, (TRAIN, validation, TEST)):
             actual = pl.read_parquet(self.dataset.folder / f"{part}.parquet")
             self.assertEqual(actual.schema, SCHEMA)
             self.assertEqual(Counter(actual.rows()), Counter(expected))
+        records = self.read_metrics(dataset)
+        trials = [r for r in records if r["partition"] == "validation"]
+        self.assertEqual(Counter(r["model"] for r in trials), {"als": 13, "item_knn": 3})
+        self.assertTrue(all("NDCG@10" in r["metrics"] for r in trials))
+        final = [r for r in records if r["partition"] == "test"]
+        self.assertEqual(final, [report.data for report in results.values()])
         for report in results.values():
             self.assertEqual(report.data["k"], [1, 2])
             self.assertEqual(report.data["users_evaluated"], 2)
@@ -338,71 +343,159 @@ class PipelineTest(unittest.TestCase):
         convert.assert_called_once()
         self.assertEqual(list(result["books"]), ["popularity"])
         self.assertEqual({p.name for p in self.dataset.folder.iterdir()},
-                         {"train.parquet", "test.parquet", "validation.parquet", "popularity.npz"})
+                         {"train.parquet", "test.parquet", "validation.parquet", "popularity.npz", "metrics.jsonl"})
+        self.assertEqual(self.read_metrics(self.dataset), [result["books"]["popularity"].data])
 
-    def test_failure_leaves_previous_datasets_untouched(self):
+    @staticmethod
+    def read_metrics(dataset):
+        return [json.loads(line) for line in (dataset.folder / "metrics.jsonl").read_text().splitlines()]
+
+    def test_save_before_test_and_preserve_previous_metrics_if_next_evaluation_fails(self):
+        dataset = replace(self.dataset, tuning={"item_knn": ()})
+
+        def examine(model, fold, **kwargs):
+            name = model.model.NAME
+            restored = train.read_model(dataset.folder / f"{name}.npz", dataset)
+            restored.check_fold(model_inputs.prepare_fold(split.read_split(dataset), "test"))
+            if name == "item_knn":
+                self.assertEqual([r["model"] for r in self.read_metrics(dataset)], ["popularity"])
+                raise RuntimeError("сбой оценки")
+            return evaluate.evaluate(model, fold, **kwargs)
+
+        with patch.object(main, "evaluate", side_effect=examine), self.assertRaisesRegex(RuntimeError, "сбой оценки"):
+            main.run_pipeline(dataset, ["popularity", "item_knn"])
+        self.assertEqual([r["model"] for r in self.read_metrics(dataset)], ["popularity"])
+        self.assertTrue((dataset.folder / "item_knn.npz").is_file())
+
+    def test_first_validation_measurement_survives_interrupted_tuning(self):
+        self.origin.write_bytes(payload(TRAIN + [("a", "z", 5, VALIDATION)] + TEST))
+        dataset = replace(self.dataset, reviews=source_file(self.origin, self.reviews.path))
+        original = train.ranking_metrics
+
+        def measure(*args, **kwargs):
+            if (dataset.folder / "metrics.jsonl").exists():
+                raise RuntimeError("сбой подбора")
+            return original(*args, **kwargs)
+
+        with patch.object(train, "ranking_metrics", side_effect=measure), self.assertRaisesRegex(RuntimeError, "сбой"):
+            main.run_pipeline(dataset, ["item_knn"])
+        records = self.read_metrics(dataset)
+        self.assertEqual([(r["partition"], r["trial"]) for r in records], [("validation", 1)])
+        self.assertFalse(list(dataset.folder.glob("*.npz")))
+
+    def test_incomplete_weights_never_replace_a_working_model(self):
+        main.run_pipeline(self.dataset, ["popularity"])
+        path = self.dataset.folder / "popularity.npz"
+        previous = path.read_bytes()
+
+        def interrupted_save(destination, **kwargs):
+            destination.write_bytes(b"partial")
+            raise OSError("нет места")
+
+        with patch.object(np, "savez", side_effect=interrupted_save), self.assertRaisesRegex(OSError, "нет места"):
+            main.run_pipeline(self.dataset, ["popularity"])
+        self.assertEqual(path.read_bytes(), previous)
+        self.assertEqual(self.read_metrics(self.dataset)[0]["model"], "popularity")
+
+    def test_later_dataset_failure_preserves_completed_dataset_and_previous_unreplaced_files(self):
         other = replace(self.dataset, name="other", root=self.base / "other")
-        datasets = (self.dataset, other)
-        main.run_pipeline(datasets, ["popularity"])
-        before = {p: p.stat().st_ino for d in datasets for p in d.folder.iterdir()}
-        with (patch.object(main, "evaluate", side_effect=[None, RuntimeError("сбой")]),
-              self.assertRaisesRegex(RuntimeError, "сбой")):
-            main.run_pipeline(datasets, ["popularity"])
-        self.assertEqual({p: p.stat().st_ino for d in datasets for p in d.folder.iterdir()}, before)
+        main.run_pipeline(other, ["popularity"])
+        before = {p: p.stat().st_ino for p in other.folder.iterdir()}
+
+        def train_or_fail(name, fold, **params):
+            if fold.dataset == other:
+                self.assertEqual(self.read_metrics(self.dataset)[-1]["model"], "popularity")
+                raise RuntimeError("сбой обучения")
+            return train.train(name, fold, **params)
+
+        with patch.object(main, "train", side_effect=train_or_fail), self.assertRaisesRegex(RuntimeError, "сбой"):
+            main.run_pipeline((self.dataset, other), ["popularity"])
+        self.assertEqual({p: p.stat().st_ino for p in other.folder.iterdir()}, before)
+        self.assertTrue((self.dataset.folder / "popularity.npz").exists())
         extra = other.folder / "notes.txt"
         extra.write_text("личный файл")
         with self.assertRaises(FileExistsError):
-            main.run_pipeline(datasets, ["popularity"])
+            main.run_pipeline(other, ["popularity"])
         self.assertEqual(extra.read_text(), "личный файл")
-        self.assertEqual({p: p.stat().st_ino for p in before}, before)
 
-    def test_rollback_if_second_dataset_cannot_be_published(self):
-        other = replace(self.dataset, name="other", root=self.base / "other")
-        datasets = (self.dataset, other)
-        main.run_pipeline(datasets, ["popularity"])
-        before = {p: p.stat().st_ino for d in datasets for p in d.folder.iterdir()}
+    def test_rollback_if_new_dataset_cannot_be_published(self):
+        main.run_pipeline(self.dataset, ["popularity"])
+        before = {p: p.stat().st_ino for p in self.dataset.folder.iterdir()}
         rename = Path.rename
 
-        def fail_second(path, target):
-            if path.name == "new" and target == other.folder:
+        def fail_publish(path, target):
+            if path.name == "new" and target == self.dataset.folder:
                 raise OSError("сбой публикации")
             return rename(path, target)
 
-        with patch.object(Path, "rename", fail_second), self.assertRaisesRegex(OSError, "сбой публикации"):
-            main.run_pipeline(datasets, ["item_knn"])
-        self.assertEqual({p: p.stat().st_ino for d in datasets for p in d.folder.iterdir()}, before)
+        with patch.object(Path, "rename", fail_publish), self.assertRaisesRegex(OSError, "сбой публикации"):
+            main.run_pipeline(self.dataset, ["item_knn"])
+        self.assertEqual({p: p.stat().st_ino for p in self.dataset.folder.iterdir()}, before)
+
+    def test_raw_cache_is_separate_from_artifacts(self):
+        cache = self.base / "cache"
+        with patch.dict(os.environ, {"NEG_SAMPLING_DATA_ROOT": str(cache)}):
+            main.run_pipeline(self.dataset, ["popularity"])
+        self.assertTrue((cache / self.reviews.path).is_file())
+        self.assertFalse(self.raw.exists())
+        self.assertEqual(self.read_metrics(self.dataset)[0]["partition"], "test")
 
     def test_invalid_settings_before_download(self):
         with patch.object(main, "download", side_effect=AssertionError):
             for models in ((), ("unknown",)):
                 with self.assertRaises(ValueError):
                     main.run_pipeline(self.dataset, models)
-            for params in ({"test_start": VALIDATION}, {"validation_start": None},
-                           {"test_start": True}, {"min_rating": 0}, {"validation_start": datetime(2023, 1, 1)}):
+            for params in ({"core_n": 0}, {"core_n": True}, {"core_n": 1.5}, {"min_rating": 0}):
                 with self.assertRaises(ValueError):
                     main.run_pipeline(replace(self.dataset, **params))
             with self.assertRaises(ValueError):
                 main.run_pipeline((self.dataset, self.dataset))
 
     def test_empty_training_catalog_and_empty_holdout(self):
-        for validation, test in ((CUTOFF - 10, CUTOFF - 9), (CUTOFF + 5, CUTOFF + 6)):
-            dataset = replace(self.dataset, validation_start=validation, test_start=test)
-            results = main.run_pipeline(dataset)["books"]
-            for report in results.values():
+        events = pl.DataFrame(TRAIN, schema=SCHEMA, orient="row")
+        empty = events.clear()
+        for history, holdout in ((empty, events), (events, empty)):
+            parts = split.Split(self.dataset, history, empty, holdout)
+            fold = model_inputs.prepare_fold(parts, "test")
+            for model in MODELS:
+                report = evaluate.evaluate(train.train(model, fold), fold)
                 self.assertEqual(report.users.schema["top"], pl.List(pl.Int32))
-                if test < CUTOFF:
+                if history.is_empty():
                     self.assertEqual(report.data["items_in_catalog"], 0)
                     self.assertEqual(report.data["metrics"]["Recall@10"], 0)
                 else:
                     self.assertEqual(report.data["users_evaluated"], 0)
                     self.assertIsNone(report.data["metrics"]["Recall@10"])
 
-    def test_amazon_validation_and_test_windows_are_fourteen_days(self):
+    def test_amazon_global_core_and_time_split(self):
         for name in ("beauty", "books", "toys"):
-            dataset = get_dataset(name)
-            validation, test = dataset.split_boundaries()
-            self.assertEqual(test - validation, 14 * 86400 * 1000)
-            self.assertEqual(dataset.core_n, 4)
+            self.assertEqual(get_dataset(name).core_n, 5)
+        rows = [(f"u{u}", f"i{i}", 1, i * 5 + u) for i in range(10) for u in range(5)]
+        # Шестой пользователь теряет пятый товар после удаления редкого товара.
+        rows += [("extra", f"i{i}", 5, 50) for i in range(4)]
+        rows += [("extra", "rare", 5, 51)] * 5 + [("extra", "i0", 5, 52)]
+        dataset = replace(self.dataset, core_n=5)
+        parts = split.split(pl.DataFrame(rows[::-1], schema=SCHEMA, orient="row"), dataset, dataset.folder)
+        self.assertEqual([parts.train.height, parts.validation.height, parts.test.height], [40, 5, 5])
+        self.assertEqual(pl.concat([parts.train, parts.validation, parts.test]).rows(), rows[:50])
+        self.assertEqual(parts.settings["validation_start"], 40)
+        self.assertEqual(parts.settings["test_start"], 45)
+        self.assertEqual(split.read_split(dataset).settings, parts.settings)
+
+    def test_time_ties_stay_together_and_repeated_reviews_survive(self):
+        times = list(range(15)) + [15, 15, 15, 16, 17]
+        events = pl.DataFrame([("a", "x", 5, t) for t in times], schema=SCHEMA, orient="row")
+        parts = split.temporal_split(events, self.dataset)
+        self.assertEqual(parts.train.height, 15)
+        self.assertEqual(parts.validation["timestamp"].to_list(), [15, 15, 15])
+        self.assertEqual(parts.test["timestamp"].to_list(), [16, 17])
+
+    def test_too_few_timestamps_or_empty_core_does_not_publish(self):
+        events = pl.DataFrame(TRAIN, schema=SCHEMA, orient="row")
+        for n in (1, 5):
+            with self.assertRaisesRegex(ValueError, "метки времени"):
+                split.split(events, replace(self.dataset, core_n=n), self.dataset.folder)
+        self.assertFalse(self.dataset.folder.exists())
 
 
 class LocalDatasetTest(unittest.TestCase):
@@ -420,11 +513,7 @@ class LocalDatasetTest(unittest.TestCase):
                     raw = root / dataset.reviews.path
                     raw.parent.mkdir(parents=True)
                     raw.write_bytes(b"".join(lines))
-                    # Образец заканчивается раньше полной категории. Сохраняем два окна по 14 суток.
-                    end = transform.transform(raw)["timestamp"].max()
-                    window = 14 * 86_400_000
-                    sample = replace(dataset, root=root, reviews=source_file(raw, dataset.reviews.path),
-                                     validation_start=end - 2 * window, test_start=end - window)
+                    sample = replace(dataset, root=root, reviews=source_file(raw, dataset.reviews.path), core_n=1)
                     reports = main.run_pipeline(sample)[name]
                     parts = split.read_split(sample)
                     self.assertGreater(parts.validation.height, 0)
@@ -441,7 +530,8 @@ class LocalDatasetTest(unittest.TestCase):
                         self.assertTrue(restored.users.equals(report.users))
 
     def check_output(self, folder, fold, lines, dataset):
-        validation_start, test_start = dataset.split_boundaries()
+        validation_start = fold.settings["validation_start"]
+        test_start = fold.settings["test_start"]
         parts = {"train": [], "validation": [], "test": []}
         for line in lines:
             review = json.loads(line)
@@ -453,8 +543,9 @@ class LocalDatasetTest(unittest.TestCase):
         for part, rows in parts.items():
             self.assertEqual(Counter(pl.read_parquet(folder / f"{part}.parquet").rows()), Counter(rows))
 
-        reviewers = Counter(item for _, item in {(u, i) for u, i, _, _ in parts["train"]})
-        train = [row for row in parts["train"] if reviewers[row[1]] >= dataset.core_n]
+        for part, fraction in (("train", 0.8), ("validation", 0.1), ("test", 0.1)):
+            self.assertAlmostEqual(len(parts[part]) / sum(map(len, parts.values())), fraction, delta=0.001)
+        train = parts["train"]
         users = sorted({user for user, _, _, _ in train})
         items = sorted({item for _, item, _, _ in train})
         user_ids = {user: idx for idx, user in enumerate(users)}

@@ -6,7 +6,7 @@ from typing import Self
 import numpy as np
 from scipy.sparse import csr_matrix
 
-from pipeline.ranking import RankedBatch, row_items, unseen_mask, unseen_prefix
+from pipeline.ranking import RankedBatch, row_items, unseen_prefix
 from pipeline.tools.model_inputs import Fold
 from pipeline.tools.progress import Progress
 
@@ -18,6 +18,7 @@ class ItemKNN(ModelInterface):
     """Ранжирование по графу косинусных соседей товаров."""
 
     NAME = "item_knn"
+    RANKING_THREADS = 4
 
     neighbors: int = 20
     num_threads: int = 4
@@ -58,24 +59,22 @@ class ItemKNN(ModelInterface):
 
     def rank(self, users, seen, positive, k):
         scores = positive @ self.graph
+        scores = scores - scores.multiply(seen)
         tops = RankedBatch()
         default = np.arange(min(k, self.graph.shape[1]))
         for row in range(scores.shape[0]):
             start, end = scores.indptr[row:row + 2]
             items, values = scores.indices[start:end], scores.data[start:end]
-            excluded = row_items(seen, row)
-            if not len(items):
-                top = unseen_prefix(self.graph.shape[1], excluded, k) if len(excluded) else default
-                tops.add(top, True)
-                continue
-            eligible = unseen_mask(items, excluded)
-            items, values = items[eligible], values[eligible]
             top = items[np.lexsort((items, -values))[:k]]
             if len(top) < k:
+                excluded = row_items(seen, row)
+                if not len(items) and not len(excluded):
+                    tops.add(default, True)
+                    continue
                 fallback = unseen_prefix(self.graph.shape[1], np.union1d(excluded, top), k - len(top))
                 top = np.concatenate((top, fallback))
-            tied = not len(items) or (len(items) == self.graph.shape[1] - len(excluded)
-                                      and np.all(values == values[0]))
+            available = self.graph.shape[1] - (seen.indptr[row + 1] - seen.indptr[row])
+            tied = not len(items) or (len(items) == available and np.all(values == values[0]))
             tops.add(top, tied)
         return tops
 
