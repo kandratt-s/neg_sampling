@@ -1,102 +1,124 @@
-"""Подготовка словарей, положительных пар и CSR из train."""
+"""Общая подготовка корпуса, координат и пользователей одного окна в памяти."""
 
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from pathlib import Path
-from typing import Any, Self
 
 import numpy as np
 import polars as pl
-from numpy.typing import NDArray
+from scipy.sparse import csr_matrix
 
-from pipeline.split import Partition, Split, training_inputs, training_mode
-
-from .artifacts import _Progress, materialize
-from .configs import DatasetRef, load_dataset, rating_threshold
-
-
-MODEL_INPUT_VERSION = 2
-ItemIndices = NDArray[np.integer[Any]]
-Scorer = Callable[[int | np.integer[Any], ItemIndices, ItemIndices], NDArray[Any]]
+from pipeline.datasets import Dataset
+from pipeline.ranking import RankingData
+from pipeline.split import Partition, Split
+from pipeline.tools.progress import Progress
 
 
 @dataclass(frozen=True)
-class ModelInput:
-    data: Path
-    min_rating: int | float
+class Fold:
+    dataset: Dataset
+    partition: Partition
+    axes: dict[str, pl.DataFrame]
+    pairs: pl.DataFrame
+    ranking: RankingData
+    settings: dict
 
-    @property
-    def users(self: Self) -> Path:
-        """Вернуть путь к словарю пользователей из комплекта."""
-        return self.data.with_name("users.parquet")
-
-    @property
-    def items(self: Self) -> Path:
-        """Вернуть путь к словарю товаров из комплекта."""
-        return self.data.with_name("items.parquet")
-
-
-def axis(events: pl.LazyFrame, entity: str) -> pl.LazyFrame:
-    """Построить отсортированный словарь ID. Индекс совпадает с позицией в матрице."""
-    column = f"{entity}_id"
-    index = f"{entity}_idx"
-    return events.select(column).unique().sort(column).with_row_index(index).select(column, index)
+    def matrix(self, *, transpose: bool = False) -> csr_matrix:
+        rows, cols = (self.pairs[col].to_numpy() for col in ("user_idx", "item_idx"))
+        shape = self.ranking.shape
+        if transpose:
+            return csr_matrix((np.ones(len(rows), dtype=bool), (cols, rows)), shape=shape[::-1])
+        return csr_matrix((np.ones(len(rows), dtype=np.float32), (rows, cols)), shape=shape)
 
 
-def write_axes(train: pl.LazyFrame, work: Path) -> dict[str, pl.LazyFrame]:
-    """Записать словари пользователей и товаров и вернуть ленивые таблицы для связывания пар."""
-    axes = {}
-    for entity in ("user", "item"):
-        path = work / f"{entity}s.parquet"
-        axis(train, entity).sink_parquet(path, engine="streaming")
-        axes[entity] = pl.scan_parquet(path)
-    return axes
-
-
-def write_csr(
-    pairs: pl.LazyFrame, axes: Mapping[str, pl.LazyFrame], output: Path, *, row: str, col: str, dtype: str,
-) -> None:
-    """Сохранить CSR положительных пар с осями и типом данных выбранной модели."""
-    from scipy.sparse import csr_matrix, save_npz
-
-    row_index, col_index = f"{row}_idx", f"{col}_idx"
-    coordinates = (
-        pairs.join(axes[row], on=f"{row}_id").join(axes[col], on=f"{col}_id")
-        .select(row_index, col_index).collect(engine="streaming")
+def training_corpus(
+    frames: Sequence[pl.DataFrame], threshold: float,
+) -> tuple[pl.LazyFrame, pl.DataFrame]:
+    """Пронумеровать все товары, известные к началу окна оценки."""
+    events = pl.concat([frame.lazy() for frame in frames])
+    items = _number(events.select("item_id").unique(), "item")
+    train = (
+        events.join(items.lazy(), on="item_id")
+        .select("user_id", "item_idx", (pl.col("rating") >= threshold).alias("positive"))
+        .collect(engine="streaming")
     )
-    shape = tuple(axes[axis].select(pl.len()).collect().item() for axis in (row, col))
-    matrix = csr_matrix(
-        (np.ones(coordinates.height, dtype=dtype),
-         (coordinates[row_index].to_numpy(), coordinates[col_index].to_numpy())),
-        shape=shape,
+    return train.lazy(), items
+
+
+def _number(ids: pl.LazyFrame, name: str) -> pl.DataFrame:
+    column, index = f"{name}_id", f"{name}_idx"
+    return (
+        ids.sort(column).with_row_index(index)
+        .select(column, index).collect(engine="streaming")
     )
-    save_npz(output, matrix, compressed=False)
 
 
-def build_model(
-    source: Split | Path | str | None = None, *, dataset: DatasetRef | None = None,
-    min_rating: int | float | None = None, publish: bool = False, partition: Partition = "validation",
-    model: str, output: str, writer: Callable[[pl.LazyFrame, dict[str, pl.LazyFrame], Path], None],
-) -> ModelInput:
-    """Подготовить словари и модельный файл из обучающей части выбранного разбиения."""
-    config = load_dataset(dataset, upstream=source.dataset if isinstance(source, Split) else None)
-    threshold = rating_threshold(config.options, min_rating)
-    mode = training_mode(partition)
-    inputs = training_inputs(source, config, partition)
+def build_axes(train: pl.LazyFrame, items: pl.DataFrame) -> dict[str, pl.DataFrame]:
+    users = _number(train.select("user_id").unique(), "user")
+    return {"user": users, "item": items}
 
-    def build(work: Path, _report: _Progress) -> None:
-        """Записать словари и модельный файл при промахе кэша."""
-        paths = [path for path, _, _ in inputs.values()]
-        events = pl.scan_parquet(paths[0] if len(paths) == 1 else paths)
-        axes = write_axes(events, work)
-        pairs = events.filter(pl.col("rating") >= threshold).select("user_id", "item_id").unique()
-        writer(pairs, axes, work / output)
 
-    recipe = {"version": 1, "pair_rules": MODEL_INPUT_VERSION, "mode": mode,
-              "inputs": {name: version for name, (_, _, version) in inputs.items()},
-              "min_rating": float(threshold), "polars": pl.__version__}
-    folder = materialize(config.root / "model_inputs" / model / mode, config.name, recipe,
-                         ("users.parquet", "items.parquet", output), build,
-                         {path: signature for path, signature, _ in inputs.values()},
-                         publish=publish, label=f"{model}/{mode}")
-    return ModelInput(folder / output, threshold)
+def positive_pairs(events: pl.LazyFrame, axes: Mapping[str, pl.DataFrame]) -> pl.DataFrame:
+    """Каждая положительная пара даёт ровно одну координату матрицы."""
+    return (
+        events.filter("positive")
+        .select("user_id", "item_idx").unique()
+        .join(axes["user"].lazy(), on="user_id")
+        .select("user_idx", "item_idx").collect(engine="streaming")
+    )
+
+
+def evaluation_data(
+    train: pl.LazyFrame, holdout: pl.DataFrame, threshold: int | float, axes: Mapping[str, pl.DataFrame],
+) -> RankingData:
+    """Привязать всех пользователей фолда к словарям обучающего корпуса."""
+    items, users = axes["item"], axes["user"]
+    cohort = (
+        holdout.select("user_id").unique().sort("user_id").with_row_index("row")
+        .join(users, on="user_id", how="left", maintain_order="left")
+    )
+    rows = cohort.select("user_id", "row")
+    history = (
+        train.join(rows.lazy(), on="user_id")
+        .group_by("row", "item_idx")
+        .agg(pl.col("positive").any())
+        .collect(engine="streaming")
+    )
+    positives = holdout.filter(pl.col("rating") >= threshold).select("user_id", "item_id").unique()
+    relevant = (
+        positives.join(rows, on="user_id").join(items, on="item_id")
+        .join(history.select("row", "item_idx"), on=("row", "item_idx"), how="anti")
+    )
+
+    def matrix(pairs: pl.DataFrame) -> csr_matrix:
+        return csr_matrix((np.ones(pairs.height, dtype=np.float32), (pairs["row"], pairs["item_idx"])),
+                          shape=(cohort.height, items.height))
+
+    return RankingData(
+        shape=(users.height, items.height),
+        users=cohort["user_idx"].cast(pl.Int64).fill_null(-1).to_numpy(),
+        seen=matrix(history),
+        positive=matrix(history.filter("positive")),
+        relevant=matrix(relevant),
+        positive_pairs=positives.height,
+        user_ids=cohort["user_id"].cast(pl.String),
+    )
+
+
+def prepare_fold(source: Split, partition: Partition, *, progress: bool = False) -> Fold:
+    """Для validation доступен только train. Для test добавляется validation."""
+    frames, holdout = source.window(partition)
+    dataset = source.dataset
+    threshold = dataset.rating_threshold()
+    report = Progress(f"{dataset.name}/{partition}", progress)
+    history = sum(frame.height for frame in frames)
+    with report.step(f"[1/4] Построение каталога · {history:,} отзывов в истории"):
+        events, items = training_corpus(frames, threshold)
+    with report.step(f"[2/4] Нумерация пользователей · в каталоге {items.height:,} товаров"):
+        axes = build_axes(events, items)
+    with report.step(f"[3/4] Положительные пары · {axes['user'].height:,} пользователей · оценка ≥ {threshold}"):
+        pairs = positive_pairs(events, axes)
+    with report.step(f"[4/4] История и цели для оценки · {holdout.height:,} отзывов в {partition}"):
+        ranking = evaluation_data(events, holdout, threshold, axes)
+    report(f"Готово · пар для обучения {pairs.height:,} · пользователей для оценки {len(ranking.users):,} "
+           f"· доступных целей {ranking.relevant.nnz:,}")
+    return Fold(dataset, partition, axes, pairs, ranking, source.settings)

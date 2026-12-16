@@ -3,6 +3,7 @@ __pycache__/
 *.egg-info/
 .pytest_cache/
 Amazon-Reviews-2023/raw/
+Amazon-Reviews-2023/.pipeline/
 Amazon-Reviews-2023/processed/
 Amazon-Reviews-2023/splits/
 Amazon-Reviews-2023/runs/
@@ -11,3 +12,6 @@ Amazon-Reviews-2023/prepared/
 Amazon-Reviews-2023/transform/
 Amazon-Reviews-2023/split/
 Amazon-Reviews-2023/model_inputs/
+Amazon-Reviews-2023/training_core/
+Amazon-Reviews-2023/tuning/
+Amazon-Reviews-2023/artifacts/
